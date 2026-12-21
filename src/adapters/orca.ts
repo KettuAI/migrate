@@ -1,0 +1,729 @@
+import { readdirSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import type {
+  AdapterScanOptions,
+  AdapterScanResult,
+  MigratedBot,
+  MigratedBotMemory,
+  MigratedBotRoutine,
+  MigratedProject,
+  MigratedRepoInitScript,
+  MigratedSession,
+  MigratedTranscriptTurn,
+  MigrationWarning,
+  SkippedItem,
+} from '../contract.js'
+import {
+  canonicalizePath,
+  isDirectory,
+  isFile,
+  listColumns,
+  listTables,
+  makeSessionDedupeKey,
+  normalizeHarnessId,
+  openSqliteReadOnly,
+  pathExists,
+  resolveGitAttribution,
+  safeReadJson,
+  safeReadText,
+  slugify,
+} from '../fs-utils.js'
+import { detectSecretInText, isCredentialPath, isSafeSubpath } from '../security.js'
+
+interface OrcaRoots {
+  appDataDir: string
+  botsDir: string
+  workspacesDir: string
+  inspectedPaths: string[]
+}
+
+function resolveOrcaRoots(opts: AdapterScanOptions): OrcaRoots {
+  if (opts.sourceDir) {
+    const base = canonicalizePath(opts.sourceDir)
+    const appDataDir = isDirectory(join(base, 'app-data')) ? join(base, 'app-data') : base
+    const botsDir = join(base, 'bots')
+    const workspacesDir = join(base, 'workspaces')
+    return {
+      appDataDir,
+      botsDir,
+      workspacesDir,
+      inspectedPaths: [appDataDir, botsDir, workspacesDir],
+    }
+  }
+
+  let appDataDir: string
+  if (opts.platform === 'darwin') {
+    appDataDir = join(opts.homeDir, 'Library', 'Application Support', 'orca')
+  } else if (opts.platform === 'win32') {
+    const appData = opts.env.APPDATA || join(opts.homeDir, 'AppData', 'Roaming')
+    appDataDir = join(appData, 'orca')
+  } else {
+    const xdg = opts.env.XDG_CONFIG_HOME || join(opts.homeDir, '.config')
+    appDataDir = join(xdg, 'orca')
+  }
+
+  const botsDir = join(opts.homeDir, '.orca', 'bots')
+  const workspacesDir = join(opts.homeDir, 'orca', 'workspaces')
+  return {
+    appDataDir,
+    botsDir,
+    workspacesDir,
+    inspectedPaths: [appDataDir, botsDir, workspacesDir],
+  }
+}
+
+function pickStr(row: Record<string, unknown>, keys: string[]): string | null {
+  for (const k of keys) {
+    const v = row[k]
+    if (typeof v === 'string' && v.trim().length > 0) return v.trim()
+  }
+  return null
+}
+
+function toIso(val: unknown): string | undefined {
+  if (typeof val === 'string' && val.trim()) return val.trim()
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const ms = val > 1e12 ? val : val * 1000
+    return new Date(ms).toISOString()
+  }
+  return undefined
+}
+
+function tryParseJson(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function extractProjectPathsFromJson(node: unknown, out: Set<string>, skipped: SkippedItem[], depth = 0): void {
+  if (depth > 8 || node == null) return
+  if (Array.isArray(node)) {
+    for (const item of node) extractProjectPathsFromJson(item, out, skipped, depth + 1)
+    return
+  }
+  if (typeof node !== 'object') return
+
+  const obj = node as Record<string, unknown>
+  for (const [key, val] of Object.entries(obj)) {
+    const lower = key.toLowerCase()
+    if (
+      (lower.includes('token') ||
+        lower.includes('secret') ||
+        lower.includes('apikey') ||
+        lower.includes('api_key') ||
+        lower.includes('password') ||
+        lower.includes('cookie')) &&
+      typeof val === 'string' &&
+      val.trim().length > 0
+    ) {
+      skipped.push({
+        source: 'orca',
+        category: 'credential',
+        label: `Orca integration field (${key})`,
+        reason: 'Credentials and tokens are never migrated',
+      })
+      continue
+    }
+
+    if (
+      (lower === 'path' ||
+        lower === 'repopath' ||
+        lower === 'repo_path' ||
+        lower === 'rootpath' ||
+        lower === 'root_path' ||
+        lower === 'workspacepath' ||
+        lower === 'workspace_path' ||
+        lower === 'worktreepath' ||
+        lower === 'worktree_path' ||
+        lower === 'cwd') &&
+      typeof val === 'string' &&
+      (val.startsWith('/') || /^[A-Za-z]:[\\/]/.test(val))
+    ) {
+      if (!isCredentialPath(val)) {
+        out.add(canonicalizePath(val))
+      }
+      continue
+    }
+
+    if (val && typeof val === 'object') {
+      extractProjectPathsFromJson(val, out, skipped, depth + 1)
+    }
+  }
+}
+
+function addProjectPath(
+  projectMap: Map<string, MigratedProject>,
+  candidatePath: string,
+  preferredName?: string,
+): { projectRoot: string; isWorktree: boolean; branch?: string } {
+  const attr = resolveGitAttribution(candidatePath)
+  const root = attr.projectRoot
+  let existing = projectMap.get(root)
+  if (!existing) {
+    existing = {
+      id: `orca:${slugify(basename(root))}:${projectMap.size + 1}`,
+      source: 'orca',
+      name: preferredName?.trim() || basename(root) || root,
+      path: root,
+      worktreePaths: [],
+      ...(attr.branch && !attr.isWorktree ? { defaultBranch: attr.branch } : {}),
+    }
+    projectMap.set(root, existing)
+  }
+  const canonicalCandidate = canonicalizePath(candidatePath)
+  if (attr.isWorktree && canonicalCandidate !== root && !existing.worktreePaths.includes(canonicalCandidate)) {
+    existing.worktreePaths.push(canonicalCandidate)
+  }
+  return attr
+}
+
+function scanProfileStateDb(
+  dbPath: string,
+  projectMap: Map<string, MigratedProject>,
+  skipped: SkippedItem[],
+  warnings: MigrationWarning[],
+): void {
+  let handle: ReturnType<typeof openSqliteReadOnly> | null = null
+  try {
+    handle = openSqliteReadOnly(dbPath)
+    const tables = listTables(handle.db)
+    const discoveredPaths = new Set<string>()
+
+    if (tables.has('profile_state_documents')) {
+      const cols = listColumns(handle.db, 'profile_state_documents')
+      const rows = handle.db.prepare('SELECT * FROM profile_state_documents').all() as Array<
+        Record<string, unknown>
+      >
+
+      // Optional chunked parts table
+      const partsByDoc = new Map<string, Array<{ idx: number; text: string }>>()
+      if (tables.has('profile_state_document_parts')) {
+        const partRows = handle.db
+          .prepare('SELECT * FROM profile_state_document_parts')
+          .all() as Array<Record<string, unknown>>
+        for (const p of partRows) {
+          const key = pickStr(p, ['document_key', 'doc_key', 'document_id', 'key', 'id'])
+          const text = pickStr(p, ['payload', 'content', 'chunk', 'data', 'part_data', 'json'])
+          const idxRaw = p.part_index ?? p.seq ?? p.idx ?? p.position ?? 0
+          const idx = typeof idxRaw === 'number' ? idxRaw : Number(idxRaw) || 0
+          if (key && text != null) {
+            const arr = partsByDoc.get(key) ?? []
+            arr.push({ idx, text })
+            partsByDoc.set(key, arr)
+          }
+        }
+      }
+
+      for (const row of rows) {
+        const key = pickStr(row, ['document_key', 'key', 'id', 'name']) ?? ''
+        let rawPayload: unknown = null
+        for (const col of ['payload', 'data', 'json', 'content', 'value', 'state']) {
+          if (cols.has(col) && row[col] != null) {
+            rawPayload = row[col]
+            break
+          }
+        }
+
+        if (rawPayload == null && key && partsByDoc.has(key)) {
+          const parts = partsByDoc.get(key)!
+          parts.sort((a, b) => a.idx - b.idx)
+          rawPayload = parts.map((p) => p.text).join('')
+        }
+
+        const parsed = tryParseJson(rawPayload)
+        if (parsed != null) {
+          extractProjectPathsFromJson(parsed, discoveredPaths, skipped)
+        }
+      }
+    }
+
+    for (const p of discoveredPaths) {
+      addProjectPath(projectMap, p)
+    }
+  } catch (err) {
+    warnings.push({
+      source: 'orca',
+      code: 'profile-state-read-error',
+      message: err instanceof Error ? err.message : String(err),
+      path: dbPath,
+    })
+  } finally {
+    handle?.cleanup()
+  }
+}
+
+function scanSessionJournalDb(
+  dbPath: string,
+  projectMap: Map<string, MigratedProject>,
+  sessions: MigratedSession[],
+  skipped: SkippedItem[],
+  warnings: MigrationWarning[],
+): void {
+  let handle: ReturnType<typeof openSqliteReadOnly> | null = null
+  try {
+    handle = openSqliteReadOnly(dbPath)
+    const tables = listTables(handle.db)
+    const turnsBySession = new Map<string, MigratedTranscriptTurn[]>()
+
+    if (tables.has('journal_items')) {
+      const itemRows = handle.db.prepare('SELECT * FROM journal_items').all() as Array<
+        Record<string, unknown>
+      >
+      for (const row of itemRows) {
+        const sid = pickStr(row, ['session_id', 'record_id', 'chat_id', 'thread_id'])
+        if (!sid) continue
+        const payloadObj = tryParseJson(row.payload ?? row.data ?? row.content) as
+          | Record<string, unknown>
+          | null
+        const roleRaw =
+          pickStr(row, ['role', 'kind', 'type', 'author']) ??
+          (payloadObj ? pickStr(payloadObj, ['role', 'kind', 'type']) : null) ??
+          ''
+        const lowerRole = roleRaw.toLowerCase()
+        const role: 'user' | 'assistant' | null =
+          lowerRole.includes('user') || lowerRole === 'human'
+            ? 'user'
+            : lowerRole.includes('assistant') || lowerRole.includes('agent') || lowerRole === 'model'
+              ? 'assistant'
+              : null
+        if (!role) continue
+
+        const text =
+          pickStr(row, ['text', 'message', 'body']) ??
+          (typeof row.content === 'string' && !payloadObj ? row.content.trim() : null) ??
+          (payloadObj ? pickStr(payloadObj, ['text', 'content', 'message', 'body']) : null)
+        if (!text) continue
+
+        if (detectSecretInText(text)) {
+          skipped.push({
+            source: 'orca',
+            category: 'credential',
+            label: `Journal entry in session ${sid}`,
+            reason: 'Transcript item matched a secret pattern and was omitted',
+          })
+          continue
+        }
+
+        const list = turnsBySession.get(sid) ?? []
+        list.push({
+          role,
+          text: text.slice(0, 8000),
+          timestamp: toIso(row.created_at ?? row.timestamp),
+        })
+        turnsBySession.set(sid, list)
+      }
+    }
+
+    const metaBySession = new Map<string, Record<string, unknown>>()
+    if (tables.has('journal_chat_state')) {
+      const stateRows = handle.db.prepare('SELECT * FROM journal_chat_state').all() as Array<
+        Record<string, unknown>
+      >
+      for (const row of stateRows) {
+        const sid = pickStr(row, ['session_id', 'record_id', 'id'])
+        if (sid) metaBySession.set(sid, row)
+      }
+    }
+
+    if (tables.has('agent_session_records')) {
+      const rows = handle.db.prepare('SELECT * FROM agent_session_records').all() as Array<
+        Record<string, unknown>
+      >
+      for (const row of rows) {
+        const recId = pickStr(row, ['session_id', 'id', 'record_id']) ?? `rec-${sessions.length + 1}`
+        const chatState = metaBySession.get(recId)
+        const payload = tryParseJson(row.payload ?? row.metadata ?? row.meta) as
+          | Record<string, unknown>
+          | null
+        const chatPayload = chatState
+          ? (tryParseJson(chatState.payload ?? chatState.state ?? chatState.data) as Record<
+              string,
+              unknown
+            > | null)
+          : null
+
+        const cwd =
+          pickStr(row, ['cwd', 'workdir', 'workspace_path', 'worktree_path', 'project_path']) ??
+          (payload ? pickStr(payload, ['cwd', 'workdir', 'workspacePath', 'worktreePath']) : null) ??
+          (chatPayload ? pickStr(chatPayload, ['cwd', 'workspacePath']) : null)
+        if (!cwd || isCredentialPath(cwd)) continue
+
+        const attr = addProjectPath(projectMap, cwd)
+        const harnessId = normalizeHarnessId(
+          pickStr(row, ['harness', 'agent', 'provider', 'backend', 'tool']) ??
+            (payload ? pickStr(payload, ['harness', 'agent', 'provider']) : null),
+        )
+        const nativeSessionId =
+          pickStr(row, [
+            'native_session_id',
+            'provider_session_id',
+            'external_session_id',
+            'cli_session_id',
+            'vendor_session_id',
+          ]) ??
+          (payload
+            ? pickStr(payload, ['nativeSessionId', 'providerSessionId', 'cliSessionId'])
+            : null)
+        const configDirRaw =
+          pickStr(row, ['config_dir', 'config_home']) ??
+          (payload ? pickStr(payload, ['configDir', 'configHome']) : null)
+        const canonicalConfigDir =
+          configDirRaw && !isCredentialPath(configDirRaw) ? canonicalizePath(configDirRaw) : null
+        const title =
+          pickStr(row, ['title', 'summary', 'name']) ??
+          (chatState ? pickStr(chatState, ['title', 'summary']) : null) ??
+          (payload ? pickStr(payload, ['title', 'summary']) : null) ??
+          turnsBySession.get(recId)?.find((t) => t.role === 'user')?.text.slice(0, 80) ??
+          `Orca session (${basename(cwd)})`
+        const model =
+          pickStr(row, ['model', 'model_id']) ??
+          (payload ? pickStr(payload, ['model', 'modelId']) : null) ??
+          undefined
+        const turns = turnsBySession.get(recId)
+        const tier = nativeSessionId ? 'A' : 'C'
+
+        sessions.push({
+          dedupeKey: makeSessionDedupeKey(harnessId, canonicalConfigDir, nativeSessionId, `orca:${recId}`),
+          source: 'orca',
+          harnessId,
+          canonicalConfigDir,
+          nativeSessionId,
+          title,
+          cwd: canonicalizePath(cwd),
+          projectRoot: attr.projectRoot,
+          externalWorktree: attr.isWorktree,
+          ...(attr.branch ? { branch: attr.branch } : {}),
+          tier,
+          ...(model ? { model } : {}),
+          createdAt: toIso(row.created_at),
+          updatedAt: toIso(row.updated_at ?? row.last_active_at ?? row.created_at),
+          turnCount: turns ? turns.length : undefined,
+          ...(tier === 'C' && turns && turns.length > 0 ? { transcript: turns.slice(0, 200) } : {}),
+        })
+      }
+    }
+  } catch (err) {
+    warnings.push({
+      source: 'orca',
+      code: 'session-journal-read-error',
+      message: err instanceof Error ? err.message : String(err),
+      path: dbPath,
+    })
+  } finally {
+    handle?.cleanup()
+  }
+}
+
+function scanOrcaWorkspaces(workspacesDir: string, projectMap: Map<string, MigratedProject>): void {
+  if (!isDirectory(workspacesDir)) return
+  let repoDirs: string[]
+  try {
+    repoDirs = readdirSync(workspacesDir)
+  } catch {
+    return
+  }
+
+  for (const repoEntry of repoDirs) {
+    const repoFolder = join(workspacesDir, repoEntry)
+    if (!isSafeSubpath(workspacesDir, repoFolder) || !isDirectory(repoFolder)) continue
+    // Check if the first level itself is a worktree
+    if (pathExists(join(repoFolder, '.git'))) {
+      addProjectPath(projectMap, repoFolder)
+      continue
+    }
+    let worktrees: string[]
+    try {
+      worktrees = readdirSync(repoFolder)
+    } catch {
+      continue
+    }
+    for (const wt of worktrees) {
+      const wtPath = join(repoFolder, wt)
+      if (!isSafeSubpath(workspacesDir, wtPath) || !isDirectory(wtPath)) continue
+      if (pathExists(join(wtPath, '.git'))) {
+        addProjectPath(projectMap, wtPath)
+      }
+    }
+  }
+}
+
+function scanOrcaBots(
+  botsDir: string,
+  bots: MigratedBot[],
+  skipped: SkippedItem[],
+  warnings: MigrationWarning[],
+): void {
+  if (!isDirectory(botsDir)) return
+  let entries: string[]
+  try {
+    entries = readdirSync(botsDir)
+  } catch {
+    return
+  }
+
+  for (const entry of entries) {
+    if (entry.startsWith('.')) continue
+    const botDir = join(botsDir, entry)
+    if (!isSafeSubpath(botsDir, botDir)) {
+      skipped.push({
+        source: 'orca',
+        category: 'symlink-escape',
+        label: `Bot directory ${entry}`,
+        reason: 'Symlink escapes the Orca bots directory',
+        path: botDir,
+      })
+      continue
+    }
+    if (!isDirectory(botDir)) continue
+
+    const soulPath = join(botDir, 'SOUL.md')
+    const rolePath = join(botDir, 'ROLE.md')
+    let roleMarkdown = ''
+    if (isFile(soulPath) && isSafeSubpath(botDir, soulPath)) {
+      roleMarkdown = safeReadText(soulPath) ?? ''
+    } else if (isFile(rolePath) && isSafeSubpath(botDir, rolePath)) {
+      roleMarkdown = safeReadText(rolePath) ?? ''
+    }
+
+    const secretInRole = roleMarkdown ? detectSecretInText(roleMarkdown) : null
+    if (secretInRole) {
+      skipped.push({
+        source: 'orca',
+        category: 'secret-memory',
+        label: `${entry}/SOUL.md`,
+        reason: `Skipped role prompt containing suspected secret (${secretInRole})`,
+        path: soulPath,
+      })
+      roleMarkdown = ''
+    }
+
+    const memories: MigratedBotMemory[] = []
+    const rootMemory = join(botDir, 'MEMORY.md')
+    if (isFile(rootMemory) && isSafeSubpath(botDir, rootMemory)) {
+      const content = safeReadText(rootMemory)
+      if (content != null) {
+        const hit = detectSecretInText(content)
+        if (hit) {
+          skipped.push({
+            source: 'orca',
+            category: 'secret-memory',
+            label: `${entry}/MEMORY.md`,
+            reason: `Skipped memory file containing suspected secret (${hit})`,
+            path: rootMemory,
+          })
+        } else if (content.trim().length > 0) {
+          memories.push({ filename: 'MEMORY.md', content })
+        }
+      }
+    }
+
+    const memoryDir = join(botDir, 'memory')
+    if (isDirectory(memoryDir) && isSafeSubpath(botDir, memoryDir)) {
+      try {
+        for (const mf of readdirSync(memoryDir).sort()) {
+          if (!mf.endsWith('.md')) continue
+          const full = join(memoryDir, mf)
+          if (!isSafeSubpath(botDir, full)) {
+            skipped.push({
+              source: 'orca',
+              category: 'symlink-escape',
+              label: `${entry}/memory/${mf}`,
+              reason: 'Memory symlink escapes bot directory',
+              path: full,
+            })
+            continue
+          }
+          const content = safeReadText(full)
+          if (content == null) continue
+          const hit = detectSecretInText(content)
+          if (hit) {
+            skipped.push({
+              source: 'orca',
+              category: 'secret-memory',
+              label: `${entry}/memory/${mf}`,
+              reason: `Skipped memory file containing suspected secret (${hit})`,
+              path: full,
+            })
+          } else if (content.trim().length > 0) {
+            memories.push({ filename: `memory/${mf}`, content })
+          }
+        }
+      } catch (err) {
+        warnings.push({
+          source: 'orca',
+          code: 'bot-memory-read-error',
+          message: err instanceof Error ? err.message : String(err),
+          path: memoryDir,
+        })
+      }
+    }
+
+    const skillRefs: string[] = []
+    const skillsDir = join(botDir, '.agents', 'skills')
+    if (isDirectory(skillsDir) && isSafeSubpath(botDir, skillsDir)) {
+      try {
+        for (const sk of readdirSync(skillsDir).sort()) {
+          if (sk.startsWith('.')) continue
+          const skPath = join(skillsDir, sk)
+          if (isSafeSubpath(botDir, skPath)) {
+            skillRefs.push(sk)
+          }
+        }
+      } catch {
+        // ignore unreadable skills dir
+      }
+    }
+
+    const routines: MigratedBotRoutine[] = []
+    for (const schedFile of ['schedules.json', 'routines.json', 'cron.json']) {
+      const schedPath = join(botDir, schedFile)
+      if (!isFile(schedPath) || !isSafeSubpath(botDir, schedPath)) continue
+      const parsed = safeReadJson<unknown>(schedPath)
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).schedules)
+          ? ((parsed as Record<string, unknown>).schedules as unknown[])
+          : []
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        const schedule = pickStr(rec, ['cron', 'schedule', 'expression'])
+        if (!schedule) continue
+        const name = pickStr(rec, ['name', 'title', 'id']) ?? `Schedule ${routines.length + 1}`
+        const prompt = pickStr(rec, ['prompt', 'instruction', 'task']) ?? undefined
+        if (prompt && detectSecretInText(prompt)) {
+          skipped.push({
+            source: 'orca',
+            category: 'secret-memory',
+            label: `${entry}/${schedFile} (${name})`,
+            reason: 'Skipped routine prompt containing suspected secret',
+          })
+          continue
+        }
+        routines.push({ name, schedule, ...(prompt ? { prompt } : {}), enabled: false })
+      }
+    }
+
+    // Skip empty folders that contain neither role nor memories nor skills
+    if (!roleMarkdown && memories.length === 0 && skillRefs.length === 0 && routines.length === 0) {
+      continue
+    }
+
+    const firstHeading = roleMarkdown.match(/^#\s+(.+)$/m)?.[1]?.trim()
+    const descLine = roleMarkdown
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.length > 0 && !l.startsWith('#'))
+
+    bots.push({
+      id: `orca-bot:${slugify(entry)}`,
+      source: 'orca',
+      name: firstHeading || entry,
+      handle: `@${slugify(entry)}`,
+      ...(descLine ? { description: descLine.slice(0, 140) } : {}),
+      roleMarkdown,
+      memories,
+      skillRefs,
+      routines,
+      sourcePath: botDir,
+    })
+  }
+}
+
+function scanOrcaRepoScripts(
+  projectMap: Map<string, MigratedProject>,
+  repoInitScripts: MigratedRepoInitScript[],
+): void {
+  for (const project of projectMap.values()) {
+    for (const filename of ['orca.yaml', '.worktreeinclude']) {
+      const filePath = join(project.path, filename)
+      if (!isFile(filePath)) continue
+      const content = safeReadText(filePath, 64 * 1024)
+      if (!content) continue
+      const preview = content
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.startsWith('#'))
+        .slice(0, 4)
+        .join(' · ')
+        .slice(0, 240)
+      repoInitScripts.push({
+        source: 'orca',
+        projectPath: project.path,
+        filename,
+        filePath,
+        preview: preview || filename,
+        defaultSelected: false,
+      })
+    }
+  }
+}
+
+export function detectOrca(opts: AdapterScanOptions): AdapterScanResult['detected'] {
+  const roots = resolveOrcaRoots(opts)
+  const foundPaths = roots.inspectedPaths.filter((p) => pathExists(p))
+  return {
+    source: 'orca',
+    label: 'Orca',
+    detected: foundPaths.length > 0,
+    inspectedPaths: roots.inspectedPaths,
+    foundPaths,
+    summaryHint: foundPaths.length > 0 ? 'Projects, worktree sessions, bots & memories' : undefined,
+  }
+}
+
+export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
+  const roots = resolveOrcaRoots(opts)
+  const detected = detectOrca(opts)
+  const projectMap = new Map<string, MigratedProject>()
+  const sessions: MigratedSession[] = []
+  const bots: MigratedBot[] = []
+  const repoInitScripts: MigratedRepoInitScript[] = []
+  const skipped: SkippedItem[] = []
+  const warnings: MigrationWarning[] = []
+
+  if (!detected.detected) {
+    return { detected, projects: [], sessions, bots, repoInitScripts, skipped, warnings }
+  }
+
+  // Flag isolated credential homes explicitly so users see they were intentionally excluded
+  for (const authDirName of ['codex-accounts', 'claude-accounts']) {
+    const authPath = join(roots.appDataDir, authDirName)
+    if (pathExists(authPath)) {
+      skipped.push({
+        source: 'orca',
+        category: 'auth-home',
+        label: `Isolated auth directory (${authDirName})`,
+        reason: 'Account credentials and isolated CLI auth homes are never migrated',
+        path: authPath,
+      })
+    }
+  }
+
+  const profileDb = join(roots.appDataDir, 'profile-state.db')
+  if (isFile(profileDb)) {
+    scanProfileStateDb(profileDb, projectMap, skipped, warnings)
+  }
+
+  const journalDb = join(roots.appDataDir, 'agent-session-journal.db')
+  if (isFile(journalDb)) {
+    scanSessionJournalDb(journalDb, projectMap, sessions, skipped, warnings)
+  }
+
+  scanOrcaWorkspaces(roots.workspacesDir, projectMap)
+  scanOrcaBots(roots.botsDir, bots, skipped, warnings)
+  scanOrcaRepoScripts(projectMap, repoInitScripts)
+
+  return {
+    detected,
+    projects: [...projectMap.values()],
+    sessions,
+    bots,
+    repoInitScripts,
+    skipped,
+    warnings,
+  }
+}
