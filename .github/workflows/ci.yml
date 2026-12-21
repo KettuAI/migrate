@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install dependencies (when package.json exists)
+        if: hashFiles('package.json') != ''
+        run: npm ci
+      - name: Typecheck
+        if: hashFiles('package.json') != ''
+        run: npm run typecheck
+      - name: Build single-file bundle
+        if: hashFiles('package.json') != ''
+        run: npm run build
+      - name: Test
+        if: hashFiles('package.json') != ''
+        run: npm test
