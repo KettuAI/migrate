@@ -1,0 +1,38 @@
+{
+  "name": "@kettu/migrate",
+  "version": "0.1.0",
+  "description": "On-demand, read-only pure-JS migrator for bringing projects, sessions, and bots into Kettu",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KettuAI/migrate.git"
+  },
+  "homepage": "https://kettu.sh",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "kettu-migrate": "./dist/kettu-migrate.mjs"
+  },
+  "exports": {
+    ".": "./dist/lib.mjs"
+  },
+  "files": [
+    "dist/kettu-migrate.mjs",
+    "dist/lib.mjs",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.1",
+    "typescript": "^5.8.2"
+  }
+}
