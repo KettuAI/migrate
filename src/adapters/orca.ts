@@ -248,6 +248,7 @@ function scanProfileStateDb(
   skipped: SkippedItem[],
   warnings: MigrationWarning[],
   index: OrcaWorkspaceIndex,
+  automationState: OrcaAutomationState,
 ): Set<string> {
   let handle: ReturnType<typeof openSqliteReadOnly> | null = null
   let hidden = new Set<string>()
@@ -300,6 +301,8 @@ function scanProfileStateDb(
 
         const parsed = tryParseJson(rawPayload)
         if (row.domain === 'repos' && Array.isArray(parsed)) repos = parsed
+        if (row.domain === 'bots' && Array.isArray(parsed)) automationState.bots = parsed
+        if (row.domain === 'automations' && Array.isArray(parsed)) automationState.automations = parsed
         if ((row.domain === 'repos' || row.domain === 'folderWorkspaces') && Array.isArray(parsed)) {
           const isRepo = row.domain === 'repos'
           for (const item of parsed as Array<Record<string, unknown> | null>) {
@@ -501,6 +504,11 @@ function scanSessionJournalDb(
 
 const MAX_TRANSCRIPT_TURNS = 200
 const MAX_TRANSCRIPT_CHARS = 200_000
+
+interface OrcaAutomationState {
+  bots: unknown[]
+  automations: unknown[]
+}
 
 interface OrcaWorkspaceIndex {
   repoPaths: Map<string, string>
@@ -973,6 +981,45 @@ function scanOrcaBots(
   }
 }
 
+/** Current Orca keeps schedules in the profile state; a Bot's own are attached to that Bot. */
+function addOrcaAutomations(
+  state: OrcaAutomationState,
+  bots: MigratedBot[],
+  skipped: SkippedItem[],
+): void {
+  for (const item of state.automations) {
+    if (!item || typeof item !== 'object') continue
+    const automation = item as Record<string, unknown>
+    const name = pickStr(automation, ['name', 'id']) ?? 'Unnamed'
+    const skip = (category: SkippedItem['category'], reason: string): void => {
+      skipped.push({ source: 'orca', category, label: `Automation ${name}`, reason })
+    }
+    const botId = (automation.bot as { botId?: unknown } | null | undefined)?.botId
+    const record = state.bots.find(
+      (b): b is Record<string, unknown> =>
+        !!b && typeof b === 'object' && (b as Record<string, unknown>).id === botId,
+    )
+    const folder = record ? pickStr(record, ['folder']) : null
+    const bot = folder ? bots.find((b) => basename(b.sourcePath) === folder) : undefined
+    if (!bot) {
+      skip('unsupported', 'Only schedules that belong to a migrated Bot are carried over')
+      continue
+    }
+    const schedule = pickStr(automation, ['rrule'])
+    // Orca stores either a cron expression or an RRULE here; Kettu only takes cron.
+    if (!schedule || schedule.trim().split(/\s+/).length !== 5) {
+      skip('unsupported', 'This schedule is not a cron expression')
+      continue
+    }
+    const prompt = pickStr(automation, ['prompt']) ?? undefined
+    if (detectSecretInText(`${name}\n${prompt ?? ''}`)) {
+      skip('secret-memory', 'Skipped routine prompt containing suspected secret')
+      continue
+    }
+    bot.routines.push({ name, schedule, ...(prompt ? { prompt } : {}), enabled: false })
+  }
+}
+
 function scanOrcaRepoScripts(
   projectMap: Map<string, MigratedProject>,
   repoInitScripts: MigratedRepoInitScript[],
@@ -1045,8 +1092,9 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
 
   const profileDb = join(resolveProfileDir(roots.appDataDir, skipped), 'profile-state.db')
   const index: OrcaWorkspaceIndex = { repoPaths: new Map(), repoNames: new Map(), folderPaths: new Map() }
+  const automationState: OrcaAutomationState = { bots: [], automations: [] }
   const hiddenPaths = isFile(profileDb)
-    ? scanProfileStateDb(profileDb, projectMap, skipped, warnings, index)
+    ? scanProfileStateDb(profileDb, projectMap, skipped, warnings, index, automationState)
     : new Set<string>()
 
   const domainDb = join(roots.appDataDir, 'agent-session-domain.db')
@@ -1074,6 +1122,7 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   const listed = skipped.filter((s) => !s.label.startsWith('Project ') || !projectMap.has(s.path ?? ''))
   skipped.splice(0, skipped.length, ...listed)
   scanOrcaBots(roots.botsDir, bots, skipped, warnings)
+  addOrcaAutomations(automationState, bots, skipped)
   scanOrcaRepoScripts(projectMap, repoInitScripts)
 
   return {
