@@ -1,3 +1,13 @@
 {
-  "signedContributors": []
+  "signedContributors": [
+    {
+      "name": "stlyx",
+      "id": 3462584,
+      "pullRequestNo": 2,
+      "claVersion": "1.0",
+      "created_at": "2026-12-24T07:28:38.953Z",
+      "commentId": 8025003068,
+      "commentUrl": "https://github.com/KettuAI/migrate/pull/2#issuecomment-8025003068"
+    }
+  ]
 }
