@@ -307,6 +307,166 @@ test('Paseo adapter reads projects.json, workspaces.json, agent sessions, and st
   }
 })
 
+test('Paseo 0.21/0.22 adapter unwraps plugin sessionId, reads workspaces.v2.json, and ignores archived/orphan projects', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-paseo-v2-'))
+  try {
+    const paseoRoot = join(dir, '.paseo')
+    const wtDir = join(dir, 'paseo-wt', 'feat-search')
+    const mainRepo = createRepoWithWorktree(dir, 'active-app', wtDir, 'feat/search')
+    const deletedRepo = join(dir, 'deleted-app')
+    const archivedRepo = join(dir, 'archived-app')
+    const legacyOnlyRepo = join(dir, 'legacy-only-app')
+    mkdirSync(deletedRepo, { recursive: true })
+    mkdirSync(archivedRepo, { recursive: true })
+    mkdirSync(legacyOnlyRepo, { recursive: true })
+
+    mkdirSync(join(paseoRoot, 'projects'), { recursive: true })
+    mkdirSync(join(paseoRoot, 'agents', 'opt-active-app'), { recursive: true })
+
+    writeFileSync(
+      join(paseoRoot, 'projects', 'projects.json'),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            projectId: 'prj_active',
+            rootPath: mainRepo,
+            displayName: 'active-app',
+            customName: 'Active App Custom',
+            archivedAt: null,
+          },
+          {
+            projectId: 'prj_archived',
+            rootPath: archivedRepo,
+            displayName: 'archived-app',
+            archivedAt: '2026-12-10T00:00:00.000Z',
+          },
+        ],
+      }),
+    )
+
+    // Legacy workspaces.json should be ignored when workspaces.v2.json is present
+    writeFileSync(
+      join(paseoRoot, 'projects', 'workspaces.json'),
+      JSON.stringify({
+        workspaces: [{ workspaceId: 'wks_old', cwd: legacyOnlyRepo, displayName: 'main' }],
+      }),
+    )
+
+    writeFileSync(
+      join(paseoRoot, 'projects', 'workspaces.v2.json'),
+      JSON.stringify({
+        version: 2,
+        workspaces: [
+          {
+            workspaceId: 'wks_active_wt',
+            projectId: 'prj_active',
+            cwd: wtDir,
+            branch: 'feat/search',
+            displayName: 'feat/search',
+            archivedAt: null,
+          },
+          {
+            workspaceId: 'wks_deleted_proj',
+            projectId: 'prj_deleted',
+            cwd: deletedRepo,
+            branch: 'main',
+            displayName: 'main',
+            archivedAt: null,
+          },
+          {
+            workspaceId: 'wks_archived_proj',
+            projectId: 'prj_archived',
+            cwd: archivedRepo,
+            branch: 'main',
+            displayName: 'main',
+            archivedAt: '2026-12-12T00:00:00.000Z',
+          },
+        ],
+      }),
+    )
+
+    // Antigravity plugin-wrapped sessionId + nested config.model + lastActivityAt
+    writeFileSync(
+      join(paseoRoot, 'agents', 'opt-active-app', 'ag-1.json'),
+      JSON.stringify({
+        id: 'ag-1',
+        provider: 'antigravity',
+        cwd: wtDir,
+        title: 'Investigate search latency',
+        internal: false,
+        createdAt: '2026-12-20T01:00:00.000Z',
+        lastActivityAt: '2026-12-21T02:00:00.000Z',
+        config: { model: 'gemini-2.5-pro' },
+        runtimeInfo: {
+          provider: 'antigravity',
+          sessionId: 'plugin:{"version":1,"data":{"sessionId":"11111111-2222-3333-4444-555555555555"}}',
+        },
+        persistence: {
+          provider: 'antigravity',
+          metadata: {
+            pluginProviderPersistence: {
+              version: 1,
+              data: { sessionId: '11111111-2222-3333-4444-555555555555' },
+            },
+          },
+        },
+      }),
+    )
+
+    // Codex session with persistence.nativeHandle & metadata.threadId
+    writeFileSync(
+      join(paseoRoot, 'agents', 'opt-active-app', 'codex-1.json'),
+      JSON.stringify({
+        id: 'codex-1',
+        provider: 'codex',
+        cwd: mainRepo,
+        title: 'Refactor auth middleware',
+        internal: false,
+        persistence: {
+          provider: 'codex',
+          nativeHandle: '01999999-aaaa-7bbb-8ccc-dddddddddddd',
+          metadata: { threadId: '01999999-aaaa-7bbb-8ccc-dddddddddddd', model: 'gpt-5-codex' },
+        },
+      }),
+    )
+
+    // Internal helper agent should be skipped
+    writeFileSync(
+      join(paseoRoot, 'agents', 'opt-active-app', 'internal-1.json'),
+      JSON.stringify({
+        id: 'internal-1',
+        provider: 'codex',
+        cwd: mainRepo,
+        title: 'Internal title helper',
+        internal: true,
+        persistence: { nativeHandle: 'should-skip' },
+      }),
+    )
+
+    const plan = scanSources(['paseo'], { sourceDir: paseoRoot, homeDir: dir })
+    assert.equal(plan.projects.length, 1)
+    assert.equal(plan.projects[0]?.path, mainRepo)
+    assert.equal(plan.projects[0]?.name, 'Active App Custom')
+    assert.deepEqual(plan.projects[0]?.worktreePaths, [wtDir])
+
+    assert.equal(plan.sessions.length, 2)
+    const ag = plan.sessions.find((s) => s.harnessId === 'antigravity')
+    const codex = plan.sessions.find((s) => s.harnessId === 'codex')
+    assert.equal(ag?.tier, 'A')
+    assert.equal(ag?.nativeSessionId, '11111111-2222-3333-4444-555555555555')
+    assert.equal(ag?.model, 'gemini-2.5-pro')
+    assert.equal(ag?.updatedAt, '2026-12-21T02:00:00.000Z')
+    assert.equal(ag?.externalWorktree, true)
+
+    assert.equal(codex?.tier, 'A')
+    assert.equal(codex?.nativeSessionId, '01999999-aaaa-7bbb-8ccc-dddddddddddd')
+    assert.equal(codex?.model, 'gpt-5-codex')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('cross-source scan deduplicates sessions sharing (harnessId, canonicalConfigDir, nativeSessionId)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-dedupe-'))
   try {
