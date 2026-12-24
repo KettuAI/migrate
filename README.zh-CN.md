@@ -16,7 +16,7 @@
 
 | 来源 | 项目与 Worktree | 历史会话 | Bot 与记忆 | 仓库初始化脚本 |
 | --- | --- | --- | --- | --- |
-| **Orca** | `profile-state.db`、`~/orca/workspaces/` | `agent-session-journal.db` 与原生 CLI 关联 | `~/.orca/bots/*`（`SOUL.md` → `ROLE.md`、`MEMORY.md`、`memory/*.md`、Skills、默认暂停的定时规则） | `orca.yaml`、`.worktreeinclude`（默认不勾选） |
+| **Orca** | `profile-state.db`、`~/orca/workspaces/` | `agent-session-domain.db`（旧版：`agent-session-journal.db`）与原生 CLI 关联 | `~/.orca/bots/*`（`SOUL.md` → `ROLE.md`、`MEMORY.md`、`memory/*.md`、Skills、默认暂停的定时规则） | `orca.yaml`、`.worktreeinclude`（默认不勾选） |
 | **T3 Code** | `statev2.sqlite` / `state.sqlite`、`~/.t3/worktrees/` | `orchestration_v2_projection_threads` 与消息记录 | — | `t3.json`（默认不勾选） |
 | **Paseo** | `~/.paseo/projects/projects.json`、`workspaces.json` | `~/.paseo/agents/<group>/*.json` | — | — |
 

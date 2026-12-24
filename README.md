@@ -16,7 +16,7 @@ Migration is typically a one-time step. Keeping third-party workbench parsers ou
 
 | Source | Projects & worktrees | Sessions | Bots & memories | Repo init scripts |
 | --- | --- | --- | --- | --- |
-| **Orca** | `profile-state.db`, `~/orca/workspaces/` | `agent-session-journal.db` + native CLI links | `~/.orca/bots/*` (`SOUL.md` → `ROLE.md`, `MEMORY.md`, `memory/*.md`, skills, paused schedules) | `orca.yaml`, `.worktreeinclude` (opt-in) |
+| **Orca** | `profile-state.db`, `~/orca/workspaces/` | `agent-session-domain.db` (older: `agent-session-journal.db`) + native CLI links | `~/.orca/bots/*` (`SOUL.md` → `ROLE.md`, `MEMORY.md`, `memory/*.md`, skills, paused schedules) | `orca.yaml`, `.worktreeinclude` (opt-in) |
 | **T3 Code** | `statev2.sqlite` / `state.sqlite`, `~/.t3/worktrees/` | `orchestration_v2_projection_threads` + messages | — | `t3.json` (opt-in) |
 | **Paseo** | `~/.paseo/projects/projects.json`, `workspaces.json` | `~/.paseo/agents/<group>/*.json` | — | — |
 
