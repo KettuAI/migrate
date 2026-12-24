@@ -1,5 +1,5 @@
 import { readdirSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 import type {
   AdapterScanOptions,
   AdapterScanResult,
@@ -159,7 +159,12 @@ function addProjectPath(
   candidatePath: string,
   preferredName?: string,
 ): { projectRoot: string; isWorktree: boolean; branch?: string } {
-  const attr = resolveGitAttribution(candidatePath)
+  let attr = resolveGitAttribution(candidatePath)
+  // A named project nested inside some other repository keeps its own folder.
+  if (preferredName && !attr.isWorktree) {
+    const own = canonicalizePath(candidatePath)
+    if (attr.projectRoot !== own) attr = { projectRoot: own, isWorktree: false }
+  }
   const root = attr.projectRoot
   let existing = projectMap.get(root)
   if (!existing) {
@@ -180,16 +185,74 @@ function addProjectPath(
   return attr
 }
 
+/**
+ * Orca keeps `profile-state.db` under `profiles/<activeProfileId>/`; older installs kept it at the
+ * top of the app data folder.
+ */
+function resolveProfileDir(appDataDir: string, skipped: SkippedItem[]): string {
+  const index = safeReadJson<{ activeProfileId?: unknown; profiles?: unknown }>(
+    join(appDataDir, 'orca-profile-index.json'),
+  )
+  const id = index?.activeProfileId
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) return appDataDir
+  const dir = join(appDataDir, 'profiles', id)
+  if (!isFile(join(dir, 'profile-state.db'))) return appDataDir
+  if (Array.isArray(index?.profiles) && index.profiles.length > 1) {
+    skipped.push({
+      source: 'orca',
+      category: 'unsupported',
+      label: 'Inactive Orca profiles',
+      reason: 'Only the active Orca profile is scanned',
+    })
+  }
+  return dir
+}
+
+/**
+ * Registers the projects listed in Orca's `repos` document. Returns the paths of hidden ones, which
+ * are only kept if a session still needs them.
+ */
+function addRepoProjects(
+  repos: unknown[],
+  projectMap: Map<string, MigratedProject>,
+  skipped: SkippedItem[],
+): Set<string> {
+  const hidden = new Set<string>()
+  for (const item of repos) {
+    if (!item || typeof item !== 'object') continue
+    const repo = item as Record<string, unknown>
+    const path = pickStr(repo, ['path'])
+    if (!path || !isAbsolute(path) || isCredentialPath(path)) continue
+    const name = pickStr(repo, ['displayName']) ?? basename(path)
+    const skip = (reason: string): void => {
+      skipped.push({ source: 'orca', category: 'unsupported', label: `Project ${name}`, reason, path })
+    }
+    if (pickStr(repo, ['connectionId'])) {
+      skip('Projects on SSH hosts are not migrated')
+    } else if (typeof repo.hiddenAt === 'number') {
+      hidden.add(canonicalizePath(path))
+      skip('Project is hidden in Orca')
+    } else if (!isDirectory(path)) {
+      skip('Project folder no longer exists')
+    } else {
+      addProjectPath(projectMap, path, name)
+    }
+  }
+  return hidden
+}
+
 function scanProfileStateDb(
   dbPath: string,
   projectMap: Map<string, MigratedProject>,
   skipped: SkippedItem[],
   warnings: MigrationWarning[],
-): void {
+): Set<string> {
   let handle: ReturnType<typeof openSqliteReadOnly> | null = null
+  let hidden = new Set<string>()
   try {
     handle = openSqliteReadOnly(dbPath)
     const tables = listTables(handle.db)
+    let repos: unknown[] | null = null
     const discoveredPaths = new Set<string>()
 
     if (tables.has('profile_state_documents')) {
@@ -234,14 +297,20 @@ function scanProfileStateDb(
         }
 
         const parsed = tryParseJson(rawPayload)
+        if (row.domain === 'repos' && Array.isArray(parsed)) repos = parsed
         if (parsed != null) {
           extractProjectPathsFromJson(parsed, discoveredPaths, skipped)
         }
       }
     }
 
-    for (const p of discoveredPaths) {
-      addProjectPath(projectMap, p)
+    // The `repos` document is Orca's project list; other paths in the state are UI leftovers.
+    if (repos) {
+      hidden = addRepoProjects(repos, projectMap, skipped)
+    } else {
+      for (const p of discoveredPaths) {
+        addProjectPath(projectMap, p)
+      }
     }
   } catch (err) {
     warnings.push({
@@ -253,6 +322,7 @@ function scanProfileStateDb(
   } finally {
     handle?.cleanup()
   }
+  return hidden
 }
 
 function scanSessionJournalDb(
@@ -703,10 +773,10 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
     }
   }
 
-  const profileDb = join(roots.appDataDir, 'profile-state.db')
-  if (isFile(profileDb)) {
-    scanProfileStateDb(profileDb, projectMap, skipped, warnings)
-  }
+  const profileDb = join(resolveProfileDir(roots.appDataDir, skipped), 'profile-state.db')
+  const hiddenPaths = isFile(profileDb)
+    ? scanProfileStateDb(profileDb, projectMap, skipped, warnings)
+    : new Set<string>()
 
   const journalDb = join(roots.appDataDir, 'agent-session-journal.db')
   if (isFile(journalDb)) {
@@ -714,6 +784,9 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   }
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap)
+  for (const path of hiddenPaths) {
+    if (!sessions.some((s) => s.projectRoot === path)) projectMap.delete(path)
+  }
   scanOrcaBots(roots.botsDir, bots, skipped, warnings)
   scanOrcaRepoScripts(projectMap, repoInitScripts)
 
