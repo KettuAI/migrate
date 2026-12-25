@@ -13,6 +13,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Release only what is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -20,7 +24,9 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - name: Generate manifest and checksums
+      - name: Write and sign the manifest
+        env:
+          MIGRATE_SIGNING_KEY: ${{ secrets.MIGRATE_SIGNING_KEY }}
         run: node scripts/make-manifest.mjs "${GITHUB_REF_NAME#v}"
       - name: Create GitHub Release
         env:
@@ -29,6 +35,8 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             dist/kettu-migrate.mjs \
             dist/manifest.json \
+            dist/manifest.json.sig \
             dist/SHA256SUMS.txt \
             --title "Kettu Migrate ${GITHUB_REF_NAME}" \
+            --verify-tag \
             --generate-notes

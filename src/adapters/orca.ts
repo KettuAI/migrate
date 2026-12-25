@@ -1,5 +1,6 @@
 import { readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import type {
   AdapterScanOptions,
   AdapterScanResult,
@@ -9,7 +10,6 @@ import type {
   MigratedProject,
   MigratedRepoInitScript,
   MigratedSession,
-  MigratedTranscriptTurn,
   MigrationWarning,
   SkippedItem,
 } from '../contract.js'
@@ -28,7 +28,20 @@ import {
   safeReadText,
   slugify,
 } from '../fs-utils.js'
+import { defaultConfigDir, NativeSessions } from '../native-files.js'
 import { detectSecretInText, isCredentialPath, isSafeSubpath } from '../security.js'
+import { counted, NO_HISTORY, omittedReason, TranscriptBuilder, usableTitle } from '../transcript.js'
+import {
+  addProjectPath,
+  isInside,
+  type OrcaCatalog,
+  readActiveProfile,
+  readBotSchedules,
+  readCatalog,
+  record,
+  type Row,
+} from './orca-profile.js'
+import { scanOrcaSessions } from './orca-sessions.js'
 
 interface OrcaRoots {
   appDataDir: string
@@ -37,8 +50,18 @@ interface OrcaRoots {
   inspectedPaths: string[]
 }
 
+function defaultAppDataDir(opts: AdapterScanOptions): string {
+  if (opts.platform === 'darwin') return join(opts.homeDir, 'Library', 'Application Support', 'orca')
+  if (opts.platform === 'win32') {
+    return join(opts.env.APPDATA || join(opts.homeDir, 'AppData', 'Roaming'), 'orca')
+  }
+  return join(opts.env.XDG_CONFIG_HOME || join(opts.homeDir, '.config'), 'orca')
+}
+
 function resolveOrcaRoots(opts: AdapterScanOptions): OrcaRoots {
-  if (opts.sourceDir) {
+  const usual = defaultAppDataDir(opts)
+  // Orca keeps Bots and worktrees outside its usual data folder, so naming that one changes nothing.
+  if (opts.sourceDir && canonicalizePath(opts.sourceDir) !== canonicalizePath(usual)) {
     const base = canonicalizePath(opts.sourceDir)
     const appDataDir = isDirectory(join(base, 'app-data')) ? join(base, 'app-data') : base
     const botsDir = join(base, 'bots')
@@ -51,24 +74,13 @@ function resolveOrcaRoots(opts: AdapterScanOptions): OrcaRoots {
     }
   }
 
-  let appDataDir: string
-  if (opts.platform === 'darwin') {
-    appDataDir = join(opts.homeDir, 'Library', 'Application Support', 'orca')
-  } else if (opts.platform === 'win32') {
-    const appData = opts.env.APPDATA || join(opts.homeDir, 'AppData', 'Roaming')
-    appDataDir = join(appData, 'orca')
-  } else {
-    const xdg = opts.env.XDG_CONFIG_HOME || join(opts.homeDir, '.config')
-    appDataDir = join(xdg, 'orca')
-  }
-
   const botsDir = join(opts.homeDir, '.orca', 'bots')
   const workspacesDir = join(opts.homeDir, 'orca', 'workspaces')
   return {
-    appDataDir,
+    appDataDir: usual,
     botsDir,
     workspacesDir,
-    inspectedPaths: [appDataDir, botsDir, workspacesDir],
+    inspectedPaths: [usual, botsDir, workspacesDir],
   }
 }
 
@@ -83,8 +95,8 @@ function pickStr(row: Record<string, unknown>, keys: string[]): string | null {
 function toIso(val: unknown): string | undefined {
   if (typeof val === 'string' && val.trim()) return val.trim()
   if (typeof val === 'number' && Number.isFinite(val)) {
-    const ms = val > 1e12 ? val : val * 1000
-    return new Date(ms).toISOString()
+    const date = new Date(val > 1e12 ? val : val * 1000)
+    return Number.isNaN(date.getTime()) ? undefined : date.toISOString()
   }
   return undefined
 }
@@ -154,33 +166,8 @@ function extractProjectPathsFromJson(node: unknown, out: Set<string>, skipped: S
   }
 }
 
-function addProjectPath(
-  projectMap: Map<string, MigratedProject>,
-  candidatePath: string,
-  preferredName?: string,
-): { projectRoot: string; isWorktree: boolean; branch?: string } {
-  const attr = resolveGitAttribution(candidatePath)
-  const root = attr.projectRoot
-  let existing = projectMap.get(root)
-  if (!existing) {
-    existing = {
-      id: `orca:${slugify(basename(root))}:${projectMap.size + 1}`,
-      source: 'orca',
-      name: preferredName?.trim() || basename(root) || root,
-      path: root,
-      worktreePaths: [],
-      ...(attr.branch && !attr.isWorktree ? { defaultBranch: attr.branch } : {}),
-    }
-    projectMap.set(root, existing)
-  }
-  const canonicalCandidate = canonicalizePath(candidatePath)
-  if (attr.isWorktree && canonicalCandidate !== root && !existing.worktreePaths.includes(canonicalCandidate)) {
-    existing.worktreePaths.push(canonicalCandidate)
-  }
-  return attr
-}
-
-function scanProfileStateDb(
+/** An earlier layout, where any document can name a project's folder. */
+function scanEarlierProfileDb(
   dbPath: string,
   projectMap: Map<string, MigratedProject>,
   skipped: SkippedItem[],
@@ -192,7 +179,14 @@ function scanProfileStateDb(
     const tables = listTables(handle.db)
     const discoveredPaths = new Set<string>()
 
-    if (tables.has('profile_state_documents')) {
+    if (!tables.has('profile_state_documents')) {
+      warnings.push({
+        source: 'orca',
+        code: 'orca-profile-unknown',
+        message: 'This version of Orca stores its projects in a way that is not supported yet',
+        path: dbPath,
+      })
+    } else {
       const cols = listColumns(handle.db, 'profile_state_documents')
       const rows = handle.db.prepare('SELECT * FROM profile_state_documents').all() as Array<
         Record<string, unknown>
@@ -255,170 +249,185 @@ function scanProfileStateDb(
   }
 }
 
-function scanSessionJournalDb(
-  dbPath: string,
+/** Reads the chats of an earlier layout, one plain column for each value; false when it is not that. */
+function readEarlierSessions(
+  db: DatabaseSync,
+  homeDir: string,
+  native: NativeSessions,
+  appDataDir: string,
   projectMap: Map<string, MigratedProject>,
   sessions: MigratedSession[],
   skipped: SkippedItem[],
-  warnings: MigrationWarning[],
-): void {
-  let handle: ReturnType<typeof openSqliteReadOnly> | null = null
-  try {
-    handle = openSqliteReadOnly(dbPath)
-    const tables = listTables(handle.db)
-    const turnsBySession = new Map<string, MigratedTranscriptTurn[]>()
+): boolean {
+  const recordColumns = listColumns(db, 'agent_session_records')
+  const recordFields = [
+    ...['session_id', 'id', 'record_id', 'cwd', 'workdir', 'workspace_path', 'worktree_path', 'project_path'],
+    ...['harness', 'agent', 'provider', 'backend', 'tool', 'native_session_id', 'provider_session_id'],
+    ...['external_session_id', 'cli_session_id', 'vendor_session_id', 'config_dir', 'config_home'],
+    ...['title', 'summary', 'name', 'model', 'model_id', 'payload', 'metadata', 'meta'],
+    ...['created_at', 'updated_at', 'last_active_at'],
+  ].filter((column) => recordColumns.has(column))
+  const cwdFields = [
+    ...['cwd', 'workdir', 'workspace_path', 'worktree_path', 'project_path'],
+    ...['payload', 'metadata', 'meta'],
+  ]
+  if (!recordFields.some((column) => cwdFields.includes(column))) return false
 
-    if (tables.has('journal_items')) {
-      const itemRows = handle.db.prepare('SELECT * FROM journal_items').all() as Array<
-        Record<string, unknown>
-      >
-      for (const row of itemRows) {
-        const sid = pickStr(row, ['session_id', 'record_id', 'chat_id', 'thread_id'])
-        if (!sid) continue
-        const payloadObj = tryParseJson(row.payload ?? row.data ?? row.content) as
-          | Record<string, unknown>
-          | null
-        const roleRaw =
-          pickStr(row, ['role', 'kind', 'type', 'author']) ??
-          (payloadObj ? pickStr(payloadObj, ['role', 'kind', 'type']) : null) ??
-          ''
-        const lowerRole = roleRaw.toLowerCase()
-        const role: 'user' | 'assistant' | null =
-          lowerRole.includes('user') || lowerRole === 'human'
-            ? 'user'
-            : lowerRole.includes('assistant') || lowerRole.includes('agent') || lowerRole === 'model'
-              ? 'assistant'
-              : null
-        if (!role) continue
-
-        const text =
-          pickStr(row, ['text', 'message', 'body']) ??
-          (typeof row.content === 'string' && !payloadObj ? row.content.trim() : null) ??
-          (payloadObj ? pickStr(payloadObj, ['text', 'content', 'message', 'body']) : null)
-        if (!text) continue
-
-        if (detectSecretInText(text)) {
-          skipped.push({
-            source: 'orca',
-            category: 'credential',
-            label: `Journal entry in session ${sid}`,
-            reason: 'Transcript item matched a secret pattern and was omitted',
-          })
-          continue
-        }
-
-        const list = turnsBySession.get(sid) ?? []
-        list.push({
-          role,
-          text: text.slice(0, 8000),
-          timestamp: toIso(row.created_at ?? row.timestamp),
-        })
-        turnsBySession.set(sid, list)
-      }
-    }
-
-    const metaBySession = new Map<string, Record<string, unknown>>()
-    if (tables.has('journal_chat_state')) {
-      const stateRows = handle.db.prepare('SELECT * FROM journal_chat_state').all() as Array<
-        Record<string, unknown>
-      >
-      for (const row of stateRows) {
-        const sid = pickStr(row, ['session_id', 'record_id', 'id'])
-        if (sid) metaBySession.set(sid, row)
-      }
-    }
-
-    if (tables.has('agent_session_records')) {
-      const rows = handle.db.prepare('SELECT * FROM agent_session_records').all() as Array<
-        Record<string, unknown>
-      >
-      for (const row of rows) {
-        const recId = pickStr(row, ['session_id', 'id', 'record_id']) ?? `rec-${sessions.length + 1}`
-        const chatState = metaBySession.get(recId)
-        const payload = tryParseJson(row.payload ?? row.metadata ?? row.meta) as
-          | Record<string, unknown>
-          | null
-        const chatPayload = chatState
-          ? (tryParseJson(chatState.payload ?? chatState.state ?? chatState.data) as Record<
-              string,
-              unknown
-            > | null)
-          : null
-
-        const cwd =
-          pickStr(row, ['cwd', 'workdir', 'workspace_path', 'worktree_path', 'project_path']) ??
-          (payload ? pickStr(payload, ['cwd', 'workdir', 'workspacePath', 'worktreePath']) : null) ??
-          (chatPayload ? pickStr(chatPayload, ['cwd', 'workspacePath']) : null)
-        if (!cwd || isCredentialPath(cwd)) continue
-
-        const attr = addProjectPath(projectMap, cwd)
-        const harnessId = normalizeHarnessId(
-          pickStr(row, ['harness', 'agent', 'provider', 'backend', 'tool']) ??
-            (payload ? pickStr(payload, ['harness', 'agent', 'provider']) : null),
+  const itemColumns = listColumns(db, 'journal_items')
+  const itemSession = ['session_id', 'record_id', 'chat_id', 'thread_id'].find((column) =>
+    itemColumns.has(column),
+  )
+  const itemFields = [
+    ...['role', 'kind', 'type', 'author', 'text', 'message', 'body', 'content', 'payload', 'data'],
+    ...['created_at', 'timestamp'],
+  ].filter((column) => itemColumns.has(column))
+  const newestFirst =
+    itemSession && itemFields.length > 0
+      ? db.prepare(
+          `SELECT ${itemFields.join(', ')} FROM journal_items ` +
+            `WHERE ${itemSession} = ? ORDER BY rowid DESC`,
         )
-        const nativeSessionId =
-          pickStr(row, [
-            'native_session_id',
-            'provider_session_id',
-            'external_session_id',
-            'cli_session_id',
-            'vendor_session_id',
-          ]) ??
-          (payload
-            ? pickStr(payload, ['nativeSessionId', 'providerSessionId', 'cliSessionId'])
-            : null)
-        const configDirRaw =
-          pickStr(row, ['config_dir', 'config_home']) ??
-          (payload ? pickStr(payload, ['configDir', 'configHome']) : null)
-        const canonicalConfigDir =
-          configDirRaw && !isCredentialPath(configDirRaw) ? canonicalizePath(configDirRaw) : null
-        const title =
-          pickStr(row, ['title', 'summary', 'name']) ??
-          (chatState ? pickStr(chatState, ['title', 'summary']) : null) ??
-          (payload ? pickStr(payload, ['title', 'summary']) : null) ??
-          turnsBySession.get(recId)?.find((t) => t.role === 'user')?.text.slice(0, 80) ??
-          `Orca session (${basename(cwd)})`
-        const model =
-          pickStr(row, ['model', 'model_id']) ??
-          (payload ? pickStr(payload, ['model', 'modelId']) : null) ??
-          undefined
-        const turns = turnsBySession.get(recId)
-        const tier = nativeSessionId ? 'A' : 'C'
+      : null
+  const stateColumns = listColumns(db, 'journal_chat_state')
+  const stateSession = ['session_id', 'record_id', 'id'].find((column) => stateColumns.has(column))
+  const stateFields = ['title', 'summary', 'payload', 'state', 'data'].filter((column) =>
+    stateColumns.has(column),
+  )
+  const chatState =
+    stateSession && stateFields.length > 0
+      ? db.prepare(
+          `SELECT ${stateFields.join(', ')} FROM journal_chat_state WHERE ${stateSession} = ?`,
+        )
+      : null
 
-        sessions.push({
-          dedupeKey: makeSessionDedupeKey(harnessId, canonicalConfigDir, nativeSessionId, `orca:${recId}`),
-          source: 'orca',
-          harnessId,
-          canonicalConfigDir,
-          nativeSessionId,
-          title,
-          cwd: canonicalizePath(cwd),
-          projectRoot: attr.projectRoot,
-          externalWorktree: attr.isWorktree,
-          ...(attr.branch ? { branch: attr.branch } : {}),
-          tier,
-          ...(model ? { model } : {}),
-          createdAt: toIso(row.created_at),
-          updatedAt: toIso(row.updated_at ?? row.last_active_at ?? row.created_at),
-          turnCount: turns ? turns.length : undefined,
-          ...(tier === 'C' && turns && turns.length > 0 ? { transcript: turns.slice(0, 200) } : {}),
-        })
+  let empty = 0
+  let index = 0
+  const records = db.prepare(`SELECT ${recordFields.join(', ')} FROM agent_session_records`)
+  for (const row of records.iterate() as Iterable<Row>) {
+    index++
+    const recId = pickStr(row, ['session_id', 'id', 'record_id']) ?? `rec-${index}`
+    const payload = record(row.payload ?? row.metadata ?? row.meta)
+    const state = (chatState?.get(recId) ?? {}) as Row
+    const cwd =
+      pickStr(row, ['cwd', 'workdir', 'workspace_path', 'worktree_path', 'project_path']) ??
+      pickStr(payload, ['cwd', 'workdir', 'workspacePath', 'worktreePath']) ??
+      pickStr(record(state.payload ?? state.state ?? state.data), ['cwd', 'workspacePath'])
+    if (!cwd || isCredentialPath(cwd)) continue
+
+    const harnessId = normalizeHarnessId(
+      pickStr(row, ['harness', 'agent', 'provider', 'backend', 'tool']) ??
+        pickStr(payload, ['harness', 'agent', 'provider']),
+    )
+    const nativeSessionId =
+      pickStr(row, [
+        'native_session_id',
+        'provider_session_id',
+        'external_session_id',
+        'cli_session_id',
+        'vendor_session_id',
+      ]) ?? pickStr(payload, ['nativeSessionId', 'providerSessionId', 'cliSessionId'])
+    const configDirRaw =
+      pickStr(row, ['config_dir', 'config_home']) ?? pickStr(payload, ['configDir', 'configHome'])
+    const isolated =
+      configDirRaw !== null &&
+      (isCredentialPath(configDirRaw) || isInside(appDataDir, canonicalizePath(configDirRaw)))
+    const usual = defaultConfigDir(harnessId, homeDir)
+    const configDir = configDirRaw && !isolated ? canonicalizePath(configDirRaw) : null
+    const canonicalConfigDir = usual && configDir === canonicalizePath(usual) ? null : configDir
+    // Kettu resumes a session from the agent's own record, so only offer that when it is there.
+    const found = nativeSessionId ? native.has(harnessId, canonicalConfigDir, nativeSessionId) : false
+    const resumable = found === true || (found === null && !isolated)
+
+    const transcript = new TranscriptBuilder()
+    if (!resumable && newestFirst) {
+      for (const item of newestFirst.iterate(recId) as Iterable<Row>) {
+        const message = readEarlierMessage(item)
+        if (message && !transcript.addOlder(message.role, message.text, message.at)) break
       }
     }
-  } catch (err) {
-    warnings.push({
+    if (transcript.omitted > 0) {
+      skipped.push({
+        source: 'orca',
+        category: 'credential',
+        label: `Orca chat ${recId}`,
+        reason: omittedReason(transcript.omitted),
+      })
+    }
+    const turns = transcript.turns()
+    if (!resumable && turns.length === 0) {
+      empty++
+      continue
+    }
+
+    const attr = addProjectPath(projectMap, cwd)
+    const title =
+      pickStr(row, ['title', 'summary', 'name']) ??
+      pickStr(state, ['title', 'summary']) ??
+      pickStr(payload, ['title', 'summary'])
+    const model = pickStr(row, ['model', 'model_id']) ?? pickStr(payload, ['model', 'modelId'])
+    sessions.push({
+      dedupeKey: makeSessionDedupeKey(harnessId, canonicalConfigDir, nativeSessionId, `orca:${recId}`),
       source: 'orca',
-      code: 'session-journal-read-error',
-      message: err instanceof Error ? err.message : String(err),
-      path: dbPath,
+      harnessId,
+      canonicalConfigDir,
+      nativeSessionId,
+      title:
+        usableTitle(title) ??
+        turns.find((turn) => turn.role === 'user')?.text.slice(0, 80) ??
+        `Orca session (${basename(cwd)})`,
+      cwd: canonicalizePath(cwd),
+      projectRoot: attr.projectRoot,
+      externalWorktree: attr.isWorktree,
+      ...(attr.branch ? { branch: attr.branch } : {}),
+      tier: resumable ? 'A' : 'C',
+      ...(model ? { model } : {}),
+      createdAt: toIso(row.created_at),
+      updatedAt: toIso(row.updated_at ?? row.last_active_at ?? row.created_at),
+      ...(resumable ? {} : { turnCount: turns.length, transcript: turns }),
     })
-  } finally {
-    handle?.cleanup()
   }
+  if (empty > 0) {
+    skipped.push({
+      source: 'orca',
+      category: 'unsupported',
+      label: counted(empty, 'empty session'),
+      reason: NO_HISTORY,
+    })
+  }
+  return true
 }
 
-function scanOrcaWorkspaces(workspacesDir: string, projectMap: Map<string, MigratedProject>): void {
+function readEarlierMessage(
+  row: Row,
+): { role: 'user' | 'assistant'; text: string; at?: string } | null {
+  const payload = record(row.payload ?? row.data ?? row.content)
+  const author =
+    pickStr(row, ['role', 'kind', 'type', 'author']) ?? pickStr(payload, ['role', 'kind', 'type'])
+  const role = author?.toLowerCase() ?? ''
+  const isUser = role.includes('user') || role === 'human'
+  const isAgent = role.includes('assistant') || role.includes('agent') || role === 'model'
+  if (!isUser && !isAgent) return null
+  const text =
+    pickStr(row, ['text', 'message', 'body']) ??
+    pickStr(payload, ['text', 'content', 'message', 'body']) ??
+    (Object.keys(payload).length === 0 ? pickStr(row, ['content']) : null)
+  if (!text) return null
+  return { role: isUser ? 'user' : 'assistant', text, at: toIso(row.created_at ?? row.timestamp) }
+}
+
+function scanOrcaWorkspaces(
+  workspacesDir: string,
+  projectMap: Map<string, MigratedProject>,
+  catalog: OrcaCatalog | null,
+): void {
   if (!isDirectory(workspacesDir)) return
+  const add = (path: string): void => {
+    // A worktree on disk must not bring back a project the user removed from Orca or hid there.
+    const known = projectMap.has(resolveGitAttribution(path).projectRoot)
+    if (!catalog || (known && !catalog.leftOut.has(canonicalizePath(path)))) {
+      addProjectPath(projectMap, path)
+    }
+  }
   let repoDirs: string[]
   try {
     repoDirs = readdirSync(workspacesDir)
@@ -431,7 +440,7 @@ function scanOrcaWorkspaces(workspacesDir: string, projectMap: Map<string, Migra
     if (!isSafeSubpath(workspacesDir, repoFolder) || !isDirectory(repoFolder)) continue
     // Check if the first level itself is a worktree
     if (pathExists(join(repoFolder, '.git'))) {
-      addProjectPath(projectMap, repoFolder)
+      add(repoFolder)
       continue
     }
     let worktrees: string[]
@@ -444,7 +453,7 @@ function scanOrcaWorkspaces(workspacesDir: string, projectMap: Map<string, Migra
       const wtPath = join(repoFolder, wt)
       if (!isSafeSubpath(workspacesDir, wtPath) || !isDirectory(wtPath)) continue
       if (pathExists(join(wtPath, '.git'))) {
-        addProjectPath(projectMap, wtPath)
+        add(wtPath)
       }
     }
   }
@@ -452,6 +461,7 @@ function scanOrcaWorkspaces(workspacesDir: string, projectMap: Map<string, Migra
 
 function scanOrcaBots(
   botsDir: string,
+  schedules: Map<string, MigratedBotRoutine[]>,
   bots: MigratedBot[],
   skipped: SkippedItem[],
   warnings: MigrationWarning[],
@@ -577,7 +587,8 @@ function scanOrcaBots(
       }
     }
 
-    const routines: MigratedBotRoutine[] = []
+    const routines: MigratedBotRoutine[] = [...(schedules.get(entry) ?? [])]
+    schedules.delete(entry)
     for (const schedFile of ['schedules.json', 'routines.json', 'cron.json']) {
       const schedPath = join(botDir, schedFile)
       if (!isFile(schedPath) || !isSafeSubpath(botDir, schedPath)) continue
@@ -703,18 +714,40 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
     }
   }
 
-  const profileDb = join(roots.appDataDir, 'profile-state.db')
-  if (isFile(profileDb)) {
-    scanProfileStateDb(profileDb, projectMap, skipped, warnings)
+  const documents = readActiveProfile(roots.appDataDir, skipped, warnings)
+  const catalog = documents && readCatalog(documents, roots.botsDir, projectMap, skipped)
+  const earlierProfileDb = join(roots.appDataDir, 'profile-state.db')
+  if (!documents && isFile(earlierProfileDb)) {
+    scanEarlierProfileDb(earlierProfileDb, projectMap, skipped, warnings)
   }
 
-  const journalDb = join(roots.appDataDir, 'agent-session-journal.db')
-  if (isFile(journalDb)) {
-    scanSessionJournalDb(journalDb, projectMap, sessions, skipped, warnings)
-  }
+  const native = new NativeSessions(opts.homeDir)
+  scanOrcaSessions({
+    appDataDir: roots.appDataDir,
+    homeDir: opts.homeDir,
+    native,
+    catalog,
+    projectMap,
+    sessions,
+    skipped,
+    warnings,
+    readEarlier: (db) =>
+      readEarlierSessions(db, opts.homeDir, native, roots.appDataDir, projectMap, sessions, skipped),
+  })
 
-  scanOrcaWorkspaces(roots.workspacesDir, projectMap)
-  scanOrcaBots(roots.botsDir, bots, skipped, warnings)
+  scanOrcaWorkspaces(roots.workspacesDir, projectMap, catalog)
+  const schedules = documents
+    ? readBotSchedules(documents, skipped)
+    : new Map<string, MigratedBotRoutine[]>()
+  scanOrcaBots(roots.botsDir, schedules, bots, skipped, warnings)
+  for (const [folder, routines] of schedules) {
+    skipped.push({
+      source: 'orca',
+      category: 'unsupported',
+      label: `${folder}: ${counted(routines.length, 'schedule')}`,
+      reason: 'The folder of their Bot no longer exists',
+    })
+  }
   scanOrcaRepoScripts(projectMap, repoInitScripts)
 
   return {

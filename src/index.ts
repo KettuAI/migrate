@@ -12,11 +12,15 @@ import type {
   SkippedItem,
   SourceId,
 } from './contract.js'
+import { fitPlan } from './bounds.js'
 import { detectOrca, scanOrca } from './adapters/orca.js'
 import { detectPaseo, scanPaseo } from './adapters/paseo.js'
 import { detectT3, scanT3 } from './adapters/t3.js'
+import { counted } from './transcript.js'
 
 export * from './contract.js'
+export { fitPlan, MAX_TRANSCRIPT_BYTES } from './bounds.js'
+export { typedText } from './transcript.js'
 export { exportStandardBundle } from './exporter.js'
 export { detectSecretInText, isCredentialPath, isSafeSubpath } from './security.js'
 export { resolveGitAttribution } from './fs-utils.js'
@@ -102,6 +106,22 @@ export function scanSources(
     }
   }
 
+  const skipped: SkippedItem[] = results.flatMap((r) => r.skipped)
+  const warnings: MigrationWarning[] = results.flatMap((r) => r.warnings)
+
+  // A session with neither text nor a record to resume would only open as an empty one.
+  const sessions = [...sessionByKey.values()].filter(
+    (s) => s.transcript?.length || (s.tier !== 'C' && s.nativeSessionId),
+  )
+  if (sessions.length < sessionByKey.size && results[0]) {
+    skipped.push({
+      source: results[0].detected.source,
+      category: 'unsupported',
+      label: counted(sessionByKey.size - sessions.length, 'session'),
+      reason: 'Their messages could not be read',
+    })
+  }
+
   const bots: MigratedBot[] = results.flatMap((r) => r.bots)
   const repoInitScripts: MigratedRepoInitScript[] = []
   const seenScripts = new Set<string>()
@@ -114,19 +134,16 @@ export function scanSources(
     }
   }
 
-  const skipped: SkippedItem[] = results.flatMap((r) => r.skipped)
-  const warnings: MigrationWarning[] = results.flatMap((r) => r.warnings)
-
-  return {
+  return fitPlan({
     schemaVersion: 1,
     migratorVersion: MIGRATOR_VERSION,
     generatedAt: new Date().toISOString(),
     sources: results.map((r) => r.detected),
     projects: [...projectByPath.values()],
-    sessions: [...sessionByKey.values()],
+    sessions,
     bots,
     repoInitScripts,
     skipped,
     warnings,
-  }
+  })
 }

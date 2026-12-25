@@ -9,6 +9,7 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 
 export interface ReadOnlySqliteHandle {
   db: DatabaseSync
@@ -69,59 +70,63 @@ export function canonicalizePath(inputPath: string): string {
   return normalize(resolve(inputPath)).replace(/[\\/]+$/, '') || '/'
 }
 
+function probe(db: DatabaseSync): DatabaseSync {
+  try {
+    // A locked or unreadable file fails here rather than halfway through a scan.
+    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get()
+    return db
+  } catch (err) {
+    db.close()
+    throw err
+  }
+}
+
+function openInPlace(dbPath: string): DatabaseSync {
+  if (isFile(`${dbPath}-journal`)) throw new Error('An unfinished write has to be rolled back first')
+  if (!isFile(`${dbPath}-wal`)) {
+    // Nobody has it open. Reading a WAL database the usual way would leave `-wal` and `-shm` files
+    // beside it, which `immutable` does not.
+    const url = pathToFileURL(dbPath)
+    url.searchParams.set('immutable', '1')
+    return probe(new DatabaseSync(url, { readOnly: true }))
+  }
+  if (!isFile(`${dbPath}-shm`)) throw new Error('Reading it in place would create a file beside it')
+  return probe(new DatabaseSync(dbPath, { readOnly: true }))
+}
+
 /**
- * Opens a SQLite database strictly read-only without ever writing to the source directory.
- * If the live database is WAL-locked or busy, copies the database (and optional -wal/-shm
- * sidecars) into a private temporary directory, opens that copy read-only, and cleans it up.
+ * Opens a SQLite database without writing anything to its folder. When it cannot be read in place,
+ * reads a private copy, which `cleanup` removes.
  */
 export function openSqliteReadOnly(dbPath: string): ReadOnlySqliteHandle {
-  try {
-    const db = new DatabaseSync(dbPath, { readOnly: true })
-    // Probe a lightweight read to ensure WAL/locking does not fail later
-    db.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get()
-    return {
-      db,
-      cleanup: () => {
-        try {
-          db.close()
-        } catch {
-          // ignore close errors
-        }
-      },
+  const close = (db: DatabaseSync): void => {
+    try {
+      db.close()
+    } catch {
+      // Already closed.
     }
+  }
+  try {
+    const db = openInPlace(dbPath)
+    return { db, cleanup: () => close(db) }
   } catch {
     const tempDir = mkdtempSync(join(tmpdir(), 'kettu-migrate-db-'))
-    const base = basename(dbPath)
-    const copyPath = join(tempDir, base)
+    const removeCopy = (): void => rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })
+    const copyPath = join(tempDir, basename(dbPath))
     try {
-      copyFileSync(dbPath, copyPath)
-      for (const suffix of ['-wal', '-shm']) {
-        if (isFile(dbPath + suffix)) {
-          copyFileSync(dbPath + suffix, copyPath + suffix)
-        }
+      for (const suffix of ['', '-wal', '-journal']) {
+        if (suffix === '' || isFile(dbPath + suffix)) copyFileSync(dbPath + suffix, copyPath + suffix)
       }
-      const db = new DatabaseSync(copyPath, { readOnly: true })
+      const db = probe(new DatabaseSync(copyPath))
       return {
         db,
         cleanup: () => {
-          try {
-            db.close()
-          } catch {
-            // ignore
-          }
-          try {
-            rmSync(tempDir, { recursive: true, force: true })
-          } catch {
-            // ignore
-          }
+          close(db)
+          removeCopy()
         },
       }
     } catch (err) {
-      try {
-        rmSync(tempDir, { recursive: true, force: true })
-      } catch {
-        // ignore
-      }
+      removeCopy()
       throw err
     }
   }
@@ -229,7 +234,7 @@ export function resolveGitAttribution(dirPath: string): GitAttribution {
 export function normalizeHarnessId(raw: string | null | undefined): string {
   const val = (raw ?? '').trim().toLowerCase()
   if (!val) return 'unknown'
-  if (val === 'claude' || val === 'claude-code' || val === 'claudecode' || val === 'claude_code') {
+  if (['claude', 'claude-code', 'claudecode', 'claude_code', 'claudeagent'].includes(val)) {
     return 'claude-code'
   }
   if (val === 'codex' || val === 'openai-codex' || val === 'codex-cli') {
@@ -252,6 +257,9 @@ export function normalizeHarnessId(raw: string | null | undefined): string {
   }
   if (val === 'gemini' || val === 'gemini-cli') {
     return 'gemini-cli'
+  }
+  if (val === 'githubcopilot' || val === 'github-copilot') {
+    return 'copilot'
   }
   if (val === 'antigravity' || val === 'agy') {
     return 'antigravity'
