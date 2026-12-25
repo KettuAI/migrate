@@ -29,6 +29,8 @@ import {
   safeReadText,
   slugify,
 } from '../fs-utils.js'
+import { NativeSessions } from '../native-files.js'
+import { counted, MAX_TRANSCRIPT_TURNS, TranscriptBuilder, typedText } from '../transcript.js'
 import { detectSecretInText, isCredentialPath, isSafeSubpath } from '../security.js'
 
 interface OrcaRoots {
@@ -342,6 +344,7 @@ function scanProfileStateDb(
 
 function scanSessionJournalDb(
   dbPath: string,
+  homeDir: string,
   projectMap: Map<string, MigratedProject>,
   sessions: MigratedSession[],
   skipped: SkippedItem[],
@@ -352,6 +355,7 @@ function scanSessionJournalDb(
     handle = openSqliteReadOnly(dbPath)
     const tables = listTables(handle.db)
     const turnsBySession = new Map<string, MigratedTranscriptTurn[]>()
+    const native = new NativeSessions(homeDir)
 
     if (tables.has('journal_items')) {
       const itemRows = handle.db.prepare('SELECT * FROM journal_items').all() as Array<
@@ -376,10 +380,12 @@ function scanSessionJournalDb(
               : null
         if (!role) continue
 
-        const text =
+        const raw =
           pickStr(row, ['text', 'message', 'body']) ??
           (typeof row.content === 'string' && !payloadObj ? row.content.trim() : null) ??
-          (payloadObj ? pickStr(payloadObj, ['text', 'content', 'message', 'body']) : null)
+          (payloadObj ? pickStr(payloadObj, ['text', 'content', 'message', 'body']) : null) ??
+          ''
+        const text = role === 'user' ? typedText(raw) : raw
         if (!text) continue
 
         if (detectSecretInText(text)) {
@@ -468,7 +474,9 @@ function scanSessionJournalDb(
           (payload ? pickStr(payload, ['model', 'modelId']) : null) ??
           undefined
         const turns = turnsBySession.get(recId)
-        const tier = nativeSessionId ? 'A' : 'C'
+        const resumable =
+          nativeSessionId !== null && native.has(harnessId, canonicalConfigDir, nativeSessionId) !== false
+        const tier = resumable ? 'A' : 'C'
 
         sessions.push({
           dedupeKey: makeSessionDedupeKey(harnessId, canonicalConfigDir, nativeSessionId, `orca:${recId}`),
@@ -486,7 +494,7 @@ function scanSessionJournalDb(
           createdAt: toIso(row.created_at),
           updatedAt: toIso(row.updated_at ?? row.last_active_at ?? row.created_at),
           turnCount: turns ? turns.length : undefined,
-          ...(tier === 'C' && turns && turns.length > 0 ? { transcript: turns.slice(0, 200) } : {}),
+          ...(tier === 'C' && turns && turns.length > 0 ? { transcript: turns.slice(-MAX_TRANSCRIPT_TURNS) } : {}),
         })
       }
     }
@@ -502,9 +510,6 @@ function scanSessionJournalDb(
   }
 }
 
-const MAX_TRANSCRIPT_TURNS = 200
-const MAX_TRANSCRIPT_CHARS = 200_000
-
 interface OrcaAutomationState {
   bots: unknown[]
   automations: unknown[]
@@ -514,16 +519,6 @@ interface OrcaWorkspaceIndex {
   repoPaths: Map<string, string>
   repoNames: Map<string, string>
   folderPaths: Map<string, string>
-}
-
-/** Claude and Codex file names for the sessions found under one config folder. */
-function listNativeSessionFiles(harnessId: string, configDir: string): string[] {
-  const root = join(configDir, harnessId === 'codex' ? 'sessions' : 'projects')
-  try {
-    return readdirSync(root, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.jsonl'))
-  } catch {
-    return []
-  }
 }
 
 function transcriptOf(
@@ -545,10 +540,7 @@ function transcriptOf(
     )
     .all(...args, MAX_TRANSCRIPT_TURNS) as Array<{ message_role: string; payload_json: string | null }>
 
-  // Newest first, so a long conversation keeps its latest turns.
-  const turns: MigratedTranscriptTurn[] = []
-  let chars = 0
-  let omitted = 0
+  const transcript = new TranscriptBuilder()
   for (const row of rows) {
     const item = tryParseJson(row.payload_json) as {
       body?: { blocks?: Array<{ type?: string; text?: unknown }> }
@@ -557,23 +549,10 @@ function transcriptOf(
     const text = (item?.body?.blocks ?? [])
       .map((b) => (b?.type === 'text' && typeof b.text === 'string' ? b.text : ''))
       .join('\n')
-      .trim()
-    if (!text) continue
-    if (detectSecretInText(text)) {
-      omitted++
-      continue
-    }
-    const clipped = text.slice(0, 8000)
-    if (chars + clipped.length > MAX_TRANSCRIPT_CHARS) break
-    chars += clipped.length
-    const timestamp = toIso(item?.observedAt)
-    turns.push({
-      role: row.message_role === 'user' ? 'user' : 'assistant',
-      text: clipped,
-      ...(timestamp ? { timestamp } : {}),
-    })
+    const role = row.message_role === 'user' ? 'user' : 'assistant'
+    if (!transcript.addOlder(role, text, toIso(item?.observedAt))) break
   }
-  return { turns: turns.reverse(), count, omitted }
+  return { turns: transcript.turns(), count, omitted: transcript.omitted }
 }
 
 /** Reads `agent-session-domain.db`, where current Orca keeps its sessions and their messages. */
@@ -604,7 +583,7 @@ function scanSessionDomainDb(
       }
     }
 
-    const nativeFiles = new Map<string, string[]>()
+    const native = new NativeSessions(homeDir)
     const seenNativeIds = new Set<string>()
     let empty = 0
     const rows = db.prepare('SELECT session_id, record_json FROM agent_session_records').all() as Array<{
@@ -665,19 +644,7 @@ function scanSessionDomainDb(
         .filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9._-]+$/.test(id))
         .reverse()
       // Kettu resumes a session from the harness's own file, so only offer that when it is there.
-      let resumableId: string | undefined
-      if (harnessId === 'claude-code' || harnessId === 'codex') {
-        const configDir =
-          canonicalConfigDir ?? join(homeDir, harnessId === 'codex' ? '.codex' : '.claude')
-        const key = `${harnessId}:${configDir}`
-        let files = nativeFiles.get(key)
-        if (!files) nativeFiles.set(key, (files = listNativeSessionFiles(harnessId, configDir)))
-        resumableId = nativeIds.find((id) =>
-          files.some((f) =>
-            harnessId === 'codex' ? f.endsWith(`-${id}.jsonl`) : basename(f) === `${id}.jsonl`,
-          ),
-        )
-      }
+      let resumableId = nativeIds.find((id) => native.has(harnessId, canonicalConfigDir, id))
       let nativeSessionId: string | null = resumableId ?? nativeIds[0] ?? null
       if (nativeSessionId && seenNativeIds.has(`${harnessId}:${nativeSessionId}`)) {
         nativeSessionId = null
@@ -749,7 +716,7 @@ function scanSessionDomainDb(
       skipped.push({
         source: 'orca',
         category: 'unsupported',
-        label: `${empty} empty sessions`,
+        label: counted(empty, 'empty session'),
         reason: 'Sessions with no messages and no resumable history are not migrated',
       })
     }
@@ -1111,7 +1078,14 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
       warnings,
     )
   } else if (isFile(journalDb)) {
-    scanSessionJournalDb(journalDb, projectMap, sessions, skipped, warnings)
+    scanSessionJournalDb(journalDb, opts.homeDir, projectMap, sessions, skipped, warnings)
+  } else if (isFile(profileDb)) {
+    warnings.push({
+      source: 'orca',
+      code: 'orca-sessions-unknown',
+      message: 'No session database was found where this version of the migrator looks for one',
+      path: roots.appDataDir,
+    })
   }
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap)

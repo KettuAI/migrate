@@ -98,7 +98,7 @@ test('Orca: reads sessions and messages from agent-session-domain.db', () => {
     assert.deepEqual(plan.projects.map((p) => p.name), ['Demo'])
     assert.ok(!plan.skipped.some((s) => s.label === 'Project Demo'))
     assert.deepEqual(plan.projects[0].worktreePaths, [])
-    assert.ok(plan.skipped.some((s) => s.label === '1 empty sessions'))
+    assert.ok(plan.skipped.some((s) => s.label === '1 empty session'))
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

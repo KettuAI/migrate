@@ -1,12 +1,12 @@
 import { readdirSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import type {
   AdapterScanOptions,
   AdapterScanResult,
   MigratedProject,
   MigratedRepoInitScript,
   MigratedSession,
-  MigratedTranscriptTurn,
   MigrationWarning,
   SkippedItem,
 } from '../contract.js'
@@ -20,10 +20,15 @@ import {
   openSqliteReadOnly,
   pathExists,
   resolveGitAttribution,
+  safeReadJson,
   safeReadText,
   slugify,
 } from '../fs-utils.js'
+import { defaultConfigDir, NativeSessions } from '../native-files.js'
 import { detectSecretInText, isCredentialPath, isSafeSubpath } from '../security.js'
+import { counted, TranscriptBuilder } from '../transcript.js'
+
+type Row = Record<string, unknown>
 
 interface T3Roots {
   rootDir: string
@@ -32,49 +37,205 @@ interface T3Roots {
   inspectedPaths: string[]
 }
 
+/** One conversation, whichever version of T3 Code stored it. */
+interface T3Thread {
+  id: string
+  projectId: string | null
+  title: string | null
+  worktreePath: string | null
+  branch: string | null
+  driver: string | null
+  instanceId: string | null
+  nativeId: string | null
+  model: string | null
+  createdAt?: string
+  updatedAt?: string
+}
+
+interface T3Store {
+  threads: T3Thread[]
+  /** Its user and assistant messages, the newest first. */
+  messagesOf: (threadId: string) => Iterable<{ role: string; text: unknown; at?: string }>
+  countOf: (threadId: string) => number
+}
+
 function resolveT3Roots(opts: AdapterScanOptions): T3Roots {
   const rootDir = opts.sourceDir ? canonicalizePath(opts.sourceDir) : join(opts.homeDir, '.t3')
   const userdataDir = join(rootDir, 'userdata')
   const worktreesDir = join(rootDir, 'worktrees')
+  return { rootDir, userdataDir, worktreesDir, inspectedPaths: [userdataDir, worktreesDir] }
+}
+
+function str(value: unknown): string | null {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
+}
+
+function record(value: unknown): Row {
+  let parsed = value
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value)
+    } catch {
+      return {}
+    }
+  }
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Row) : {}
+}
+
+function all(db: DatabaseSync, sql: string): Row[] {
+  return db.prepare(sql).all() as Row[]
+}
+
+function countByThread(db: DatabaseSync, table: string): (threadId: string) => number {
+  const counts = new Map(
+    all(
+      db,
+      `SELECT thread_id, COUNT(*) AS n FROM ${table} WHERE role IN ('user', 'assistant') GROUP BY thread_id`,
+    ).map((row) => [String(row.thread_id), Number(row.n)]),
+  )
+  return (threadId) => counts.get(threadId) ?? 0
+}
+
+/** T3 Code 0.1 and later: `statev2.sqlite`, where most of a row is JSON in `payload_json`. */
+function readV2(db: DatabaseSync, tables: Set<string>): T3Store | null {
+  if (!tables.has('orchestration_v2_projection_threads')) return null
+  const nativeIds = new Map<string, string>()
+  if (tables.has('orchestration_v2_projection_provider_threads')) {
+    for (const row of all(
+      db,
+      'SELECT provider_thread_id, payload_json FROM orchestration_v2_projection_provider_threads',
+    )) {
+      const nativeId = str(record(record(row.payload_json).nativeThreadRef).nativeId)
+      if (nativeId) nativeIds.set(String(row.provider_thread_id), nativeId)
+    }
+  }
+  const threads = all(
+    db,
+    'SELECT * FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL',
+  ).map((row): T3Thread => {
+    const payload = record(row.payload_json)
+    const active = str(row.active_provider_thread_id) ?? str(payload.activeProviderThreadId)
+    return {
+      id: String(row.thread_id),
+      projectId: str(row.project_id),
+      title: str(row.title),
+      worktreePath: str(payload.worktreePath),
+      branch: str(payload.branch),
+      driver: str(row.default_provider),
+      instanceId: str(row.provider_instance_id) ?? str(payload.providerInstanceId),
+      nativeId: active ? (nativeIds.get(active) ?? null) : null,
+      model: str(record(payload.modelSelection).model),
+      createdAt: str(row.created_at) ?? undefined,
+      updatedAt: str(row.updated_at) ?? undefined,
+    }
+  })
+  const table = 'orchestration_v2_projection_messages'
+  if (!tables.has(table)) return { threads, messagesOf: () => [], countOf: () => 0 }
+  const messages = db.prepare(
+    `SELECT role, created_at, payload_json FROM ${table} WHERE thread_id = ? ` +
+      "AND role IN ('user', 'assistant') ORDER BY created_at DESC, message_id DESC",
+  )
   return {
-    rootDir,
-    userdataDir,
-    worktreesDir,
-    inspectedPaths: [userdataDir, worktreesDir],
+    threads,
+    countOf: countByThread(db, table),
+    *messagesOf(threadId) {
+      for (const row of messages.iterate(threadId) as Iterable<Row>) {
+        yield {
+          role: String(row.role),
+          text: record(row.payload_json).text,
+          at: str(row.created_at) ?? undefined,
+        }
+      }
+    },
   }
 }
 
-function pickStr(obj: Record<string, unknown> | null | undefined, keys: string[]): string | null {
-  if (!obj) return null
-  for (const k of keys) {
-    const v = obj[k]
-    if (typeof v === 'string' && v.trim().length > 0) return v.trim()
+/** T3 Code before that: `state.sqlite`. A fresh `statev2.sqlite` holds a copy of these tables. */
+function readV1(db: DatabaseSync, tables: Set<string>): T3Store | null {
+  if (!tables.has('projection_threads')) return null
+  const byThread = (table: string): Map<string, Row> =>
+    new Map(
+      tables.has(table)
+        ? all(db, `SELECT * FROM ${table}`).map((row) => [String(row.thread_id), row])
+        : [],
+    )
+  const threadSessions = byThread('projection_thread_sessions')
+  const runtimes = byThread('provider_session_runtime')
+  const threads = all(db, 'SELECT * FROM projection_threads')
+    .filter((row) => row.deleted_at == null)
+    .map((row): T3Thread => {
+      const id = String(row.thread_id)
+      const session = threadSessions.get(id) ?? {}
+      const runtime = runtimes.get(id) ?? {}
+      const selection = record(row.model_selection_json)
+      const driver =
+        str(runtime.provider_name) ?? str(session.provider_name) ?? str(selection.provider)
+      // Claude's cursor has T3 Code's own thread id beside `resume`; for the others it is theirs.
+      const cursor = record(runtime.resume_cursor_json)
+      const nativeId =
+        normalizeHarnessId(driver) === 'claude-code'
+          ? str(cursor.resume)
+          : (str(cursor.threadId) ?? str(cursor.sessionId) ?? str(session.provider_thread_id))
+      return {
+        id,
+        projectId: str(row.project_id),
+        title: str(row.title),
+        worktreePath: str(row.worktree_path),
+        branch: str(row.branch),
+        driver: driver ?? str(selection.instanceId),
+        instanceId: str(runtime.provider_instance_id) ?? str(selection.instanceId),
+        nativeId,
+        model: str(selection.model) ?? str(row.model),
+        createdAt: str(row.created_at) ?? undefined,
+        updatedAt: str(row.updated_at) ?? undefined,
+      }
+    })
+  const table = 'projection_thread_messages'
+  if (!tables.has(table)) return { threads, messagesOf: () => [], countOf: () => 0 }
+  const messages = db.prepare(
+    `SELECT role, text, created_at FROM ${table} WHERE thread_id = ? ` +
+      "AND role IN ('user', 'assistant') ORDER BY created_at DESC, message_id DESC",
+  )
+  return {
+    threads,
+    countOf: countByThread(db, table),
+    *messagesOf(threadId) {
+      for (const row of messages.iterate(threadId) as Iterable<Row>) {
+        yield { role: String(row.role), text: row.text, at: str(row.created_at) ?? undefined }
+      }
+    },
   }
-  return null
 }
 
-function tryParseJson(raw: unknown): Record<string, unknown> | null {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>
+/**
+ * The config folder of each provider the user set one for. Only that path is read from the
+ * settings, never the keys that can be beside it.
+ */
+function readInstanceHomes(userdataDir: string, homeDir: string): Map<string, string> {
+  const homes = new Map<string, string>()
+  const settings = record(safeReadJson(join(userdataDir, 'settings.json')))
+  const add = (id: string, driver: string | null, config: Row, environment: unknown): void => {
+    const harnessId = normalizeHarnessId(driver)
+    const variable = harnessId === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR'
+    const fromEnvironment = Array.isArray(environment)
+      ? environment.map(record).find((entry) => entry.name === variable && entry.sensitive !== true)
+      : undefined
+    const raw = str(config.homePath) ?? str(fromEnvironment?.value)
+    if (!raw) return
+    const expanded = /^~(?=$|[\\/])/.test(raw) ? join(homeDir, raw.slice(1)) : raw
+    if (!isAbsolute(expanded) || isCredentialPath(expanded)) return
+    const home = canonicalizePath(resolve(expanded))
+    const own = defaultConfigDir(harnessId, homeDir)
+    if (!own || home !== canonicalizePath(own)) homes.set(id, home)
   }
-  if (typeof raw !== 'string') return null
-  try {
-    const parsed = JSON.parse(raw)
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null
-  } catch {
-    return null
+  for (const [driver, config] of Object.entries(record(settings.providers))) {
+    add(driver, driver, record(config), undefined)
   }
-}
-
-function toIso(val: unknown): string | undefined {
-  if (typeof val === 'string' && val.trim()) return val.trim()
-  if (typeof val === 'number' && Number.isFinite(val)) {
-    const ms = val > 1e12 ? val : val * 1000
-    return new Date(ms).toISOString()
+  for (const [id, value] of Object.entries(record(settings.providerInstances))) {
+    const instance = record(value)
+    add(id, str(instance.driver), record(instance.config), instance.environment)
   }
-  return undefined
+  return homes
 }
 
 function registerProject(
@@ -82,11 +243,16 @@ function registerProject(
   candidatePath: string,
   preferredName?: string,
 ): { projectRoot: string; isWorktree: boolean; branch?: string } {
-  const attr = resolveGitAttribution(candidatePath)
+  let attr = resolveGitAttribution(candidatePath)
+  const own = canonicalizePath(candidatePath)
+  // A project the user added inside some other repository keeps its own folder.
+  if (preferredName && !attr.isWorktree && attr.projectRoot !== own) {
+    attr = { projectRoot: own, isWorktree: false }
+  }
   const root = attr.projectRoot
-  let proj = projectMap.get(root)
-  if (!proj) {
-    proj = {
+  let project = projectMap.get(root)
+  if (!project) {
+    project = {
       id: `t3:${slugify(basename(root))}:${projectMap.size + 1}`,
       source: 't3',
       name: preferredName?.trim() || basename(root) || root,
@@ -94,17 +260,18 @@ function registerProject(
       worktreePaths: [],
       ...(attr.branch && !attr.isWorktree ? { defaultBranch: attr.branch } : {}),
     }
-    projectMap.set(root, proj)
+    projectMap.set(root, project)
   }
-  const canonicalCandidate = canonicalizePath(candidatePath)
-  if (attr.isWorktree && canonicalCandidate !== root && !proj.worktreePaths.includes(canonicalCandidate)) {
-    proj.worktreePaths.push(canonicalCandidate)
+  if (attr.isWorktree && own !== root && !project.worktreePaths.includes(own)) {
+    project.worktreePaths.push(own)
   }
   return attr
 }
 
 function scanT3Database(
   dbPath: string,
+  roots: T3Roots,
+  homeDir: string,
   projectMap: Map<string, MigratedProject>,
   sessions: MigratedSession[],
   skipped: SkippedItem[],
@@ -113,163 +280,128 @@ function scanT3Database(
   let handle: ReturnType<typeof openSqliteReadOnly> | null = null
   try {
     handle = openSqliteReadOnly(dbPath)
-    const tables = listTables(handle.db)
-    const projectPathById = new Map<string, string>()
-
-    const projectTable = ['projection_projects', 'projects'].find((t) => tables.has(t))
-    if (projectTable) {
-      const rows = handle.db.prepare(`SELECT * FROM "${projectTable}"`).all() as Array<
-        Record<string, unknown>
-      >
-      for (const row of rows) {
-        const payload = tryParseJson(row.payload ?? row.data ?? row.json)
-        const id = pickStr(row, ['id', 'project_id']) ?? pickStr(payload, ['id', 'projectId'])
-        const path =
-          pickStr(row, ['workspace_root', 'path', 'repo_path', 'root_path', 'cwd']) ??
-          pickStr(payload, ['workspaceRoot', 'path', 'repoPath', 'rootPath', 'cwd'])
-        const name =
-          pickStr(row, ['title', 'name']) ?? pickStr(payload, ['title', 'name']) ?? undefined
-        if (path && !isCredentialPath(path)) {
-          const attr = registerProject(projectMap, path, name)
-          if (id) projectPathById.set(id, attr.projectRoot)
-        }
-      }
+    const { db } = handle
+    const tables = listTables(db)
+    const v2 = readV2(db, tables)
+    const store = v2 && v2.threads.length > 0 ? v2 : (readV1(db, tables) ?? v2)
+    if (!store || !tables.has('projection_projects')) {
+      warnings.push({
+        source: 't3',
+        code: 't3-schema-unknown',
+        message: 'This version of T3 Code stores its data in a way that is not supported yet',
+        path: dbPath,
+      })
     }
 
-    const turnsByThread = new Map<string, MigratedTranscriptTurn[]>()
-    const msgTable = [
-      'orchestration_v2_projection_messages',
-      'projection_messages',
-      'messages',
-    ].find((t) => tables.has(t))
-    if (msgTable) {
-      const rows = handle.db.prepare(`SELECT * FROM "${msgTable}"`).all() as Array<
-        Record<string, unknown>
-      >
-      for (const row of rows) {
-        const payload = tryParseJson(row.payload ?? row.data ?? row.json)
-        const tid =
-          pickStr(row, ['thread_id', 'session_id']) ?? pickStr(payload, ['threadId', 'sessionId'])
-        if (!tid) continue
-        const roleRaw = (
-          pickStr(row, ['role', 'author', 'sender']) ??
-          pickStr(payload, ['role', 'author', 'sender']) ??
-          ''
-        ).toLowerCase()
-        const role: 'user' | 'assistant' | null =
-          roleRaw.includes('user') || roleRaw === 'human'
-            ? 'user'
-            : roleRaw.includes('assistant') || roleRaw.includes('agent') || roleRaw === 'model'
-              ? 'assistant'
-              : null
-        if (!role) continue
-
-        const text =
-          pickStr(row, ['text', 'content', 'body', 'message']) ??
-          pickStr(payload, ['text', 'content', 'body', 'message'])
-        if (!text) continue
-
-        if (detectSecretInText(text)) {
-          skipped.push({
-            source: 't3',
-            category: 'credential',
-            label: `Message in thread ${tid}`,
-            reason: 'Message matched a secret pattern and was omitted',
-          })
-          continue
-        }
-
-        const list = turnsByThread.get(tid) ?? []
-        list.push({
-          role,
-          text: text.slice(0, 8000),
-          timestamp: toIso(row.created_at ?? payload?.createdAt),
-        })
-        turnsByThread.set(tid, list)
+    const projectPaths = new Map<string, string>()
+    const skip = (label: string, reason: string, path?: string): void => {
+      skipped.push({
+        source: 't3',
+        category: 'unsupported',
+        label,
+        reason,
+        ...(path ? { path } : {}),
+      })
+    }
+    if (tables.has('projection_projects')) {
+      for (const row of all(db, 'SELECT * FROM projection_projects')) {
+        const path = str(row.workspace_root)
+        if (row.deleted_at != null || !path || !isAbsolute(path) || isCredentialPath(path)) continue
+        projectPaths.set(String(row.project_id), canonicalizePath(path))
+        const name = str(row.title) ?? basename(path)
+        if (isDirectory(path)) registerProject(projectMap, path, name)
+        else skip(`Project ${name}`, 'Project folder no longer exists', path)
       }
     }
+    if (!store) return
 
-    const threadTable = [
-      'orchestration_v2_projection_threads',
-      'projection_threads',
-      'threads',
-    ].find((t) => tables.has(t))
-    if (threadTable) {
-      const rows = handle.db.prepare(`SELECT * FROM "${threadTable}"`).all() as Array<
-        Record<string, unknown>
-      >
-      for (const row of rows) {
-        const payload = tryParseJson(row.payload ?? row.data ?? row.json)
-        const tid =
-          pickStr(row, ['id', 'thread_id']) ??
-          pickStr(payload, ['id', 'threadId']) ??
-          `thread-${sessions.length + 1}`
-        const projectId =
-          pickStr(row, ['project_id']) ?? pickStr(payload, ['projectId']) ?? undefined
-        const cwd =
-          pickStr(row, ['worktree_path', 'cwd', 'workspace_path', 'working_directory']) ??
-          pickStr(payload, ['worktreePath', 'cwd', 'workspacePath', 'workingDirectory']) ??
-          (projectId ? projectPathById.get(projectId) ?? null : null)
-        if (!cwd || isCredentialPath(cwd)) continue
+    const homes = readInstanceHomes(roots.userdataDir, homeDir)
+    const native = new NativeSessions(homeDir)
+    let withoutFolder = 0
+    let empty = 0
+    for (const thread of store.threads) {
+      const projectPath = thread.projectId ? projectPaths.get(thread.projectId) : undefined
+      const worktree =
+        thread.worktreePath && isAbsolute(thread.worktreePath) ? thread.worktreePath : undefined
+      const rawCwd = worktree ?? projectPath
+      if (!rawCwd || isCredentialPath(rawCwd)) {
+        withoutFolder++
+        continue
+      }
+      const cwd = canonicalizePath(rawCwd)
 
-        const attr = registerProject(projectMap, cwd)
-        const harnessId = normalizeHarnessId(
-          pickStr(row, ['provider', 'harness', 'agent', 'runtime']) ??
-            pickStr(payload, ['provider', 'harness', 'agent', 'runtime']),
-        )
-        const nativeSessionId =
-          pickStr(row, [
-            'provider_session_id',
-            'native_session_id',
-            'external_session_id',
-            'cli_session_id',
-            'session_id',
-          ]) ??
-          pickStr(payload, [
-            'providerSessionId',
-            'nativeSessionId',
-            'externalSessionId',
-            'cliSessionId',
-          ])
-        const configDirRaw =
-          pickStr(row, ['config_dir']) ?? pickStr(payload, ['configDir']) ?? null
-        const canonicalConfigDir =
-          configDirRaw && !isCredentialPath(configDirRaw) ? canonicalizePath(configDirRaw) : null
-        const turns = turnsByThread.get(tid)
-        const title =
-          pickStr(row, ['title', 'name', 'summary']) ??
-          pickStr(payload, ['title', 'name', 'summary']) ??
-          turns?.find((t) => t.role === 'user')?.text.slice(0, 80) ??
-          `T3 thread (${basename(cwd)})`
-        const branch =
-          pickStr(row, ['branch', 'git_branch']) ??
-          pickStr(payload, ['branch', 'gitBranch']) ??
-          attr.branch
-        const model =
-          pickStr(row, ['model', 'model_id']) ??
-          pickStr(payload, ['model', 'modelId']) ??
-          undefined
-        const tier = nativeSessionId ? 'A' : 'C'
-
-        sessions.push({
-          dedupeKey: makeSessionDedupeKey(harnessId, canonicalConfigDir, nativeSessionId, `t3:${tid}`),
+      const harnessId = normalizeHarnessId(thread.driver)
+      const configDir =
+        (thread.instanceId ? homes.get(thread.instanceId) : undefined) ??
+        (thread.driver ? homes.get(thread.driver) : undefined) ??
+        null
+      // Kettu resumes a session from the harness's own record, so only offer that when it is there.
+      const resumable =
+        thread.nativeId !== null && native.has(harnessId, configDir, thread.nativeId) === true
+      const transcript = new TranscriptBuilder()
+      if (!resumable) {
+        for (const message of store.messagesOf(thread.id)) {
+          if (typeof message.text !== 'string') continue
+          const role = message.role === 'user' ? 'user' : 'assistant'
+          if (!transcript.addOlder(role, message.text, message.at)) break
+        }
+      }
+      const turns = transcript.turns()
+      if (!resumable && turns.length === 0) {
+        empty++
+        continue
+      }
+      if (transcript.omitted > 0) {
+        skipped.push({
           source: 't3',
-          harnessId,
-          canonicalConfigDir,
-          nativeSessionId,
-          title,
-          cwd: canonicalizePath(cwd),
-          projectRoot: attr.projectRoot,
-          externalWorktree: attr.isWorktree || cwd.includes('/.t3/worktrees/') || cwd.includes('\\.t3\\worktrees\\'),
-          ...(branch ? { branch } : {}),
-          tier,
-          ...(model ? { model } : {}),
-          createdAt: toIso(row.created_at ?? payload?.createdAt),
-          updatedAt: toIso(row.updated_at ?? payload?.updatedAt ?? row.created_at),
-          turnCount: turns ? turns.length : undefined,
-          ...(tier === 'C' && turns && turns.length > 0 ? { transcript: turns.slice(0, 200) } : {}),
+          category: 'credential',
+          label: `T3 thread ${thread.id}`,
+          reason: `${transcript.omitted} messages matched a secret pattern and were omitted`,
         })
       }
+
+      // A folder that is gone still belongs to the repository around it, when there is one.
+      const attr = resolveGitAttribution(cwd)
+      const isWorktree = attr.isWorktree || (worktree !== undefined && cwd !== projectPath)
+      const projectRoot =
+        projectPath && isDirectory(projectPath) ? projectPath : canonicalizePath(attr.projectRoot)
+      if (isDirectory(projectRoot)) {
+        registerProject(projectMap, projectRoot, projectRoot === projectPath ? undefined : basename(projectRoot))
+        const project = projectMap.get(projectRoot)
+        if (project && isWorktree && isDirectory(cwd) && !project.worktreePaths.includes(cwd)) {
+          project.worktreePaths.push(cwd)
+        }
+      }
+      const branch = thread.branch ?? attr.branch
+      const title = thread.title && !detectSecretInText(thread.title) ? thread.title : null
+      sessions.push({
+        dedupeKey: makeSessionDedupeKey(harnessId, configDir, thread.nativeId, `t3:${thread.id}`),
+        source: 't3',
+        harnessId,
+        canonicalConfigDir: configDir,
+        nativeSessionId: thread.nativeId,
+        title:
+          title ??
+          turns.find((turn) => turn.role === 'user')?.text.slice(0, 80) ??
+          `T3 thread (${basename(cwd)})`,
+        cwd,
+        projectRoot,
+        externalWorktree: isWorktree,
+        ...(branch ? { branch } : {}),
+        tier: resumable ? 'A' : 'C',
+        ...(thread.model ? { model: thread.model } : {}),
+        createdAt: thread.createdAt,
+        updatedAt: thread.updatedAt ?? thread.createdAt,
+        turnCount: store.countOf(thread.id),
+        ...(resumable ? {} : { transcript: turns }),
+      })
+    }
+    if (withoutFolder > 0) skip(counted(withoutFolder, 'session'), 'T3 Code no longer knows their folder')
+    if (empty > 0) {
+      skip(
+        counted(empty, 'empty session'),
+        'Sessions with no messages and no resumable history are not migrated',
+      )
     }
   } catch (err) {
     warnings.push({
@@ -308,9 +440,7 @@ function scanT3Worktrees(worktreesDir: string, projectMap: Map<string, MigratedP
     for (const child of children) {
       const wtPath = join(repoFolder, child)
       if (!isSafeSubpath(worktreesDir, wtPath) || !isDirectory(wtPath)) continue
-      if (pathExists(join(wtPath, '.git'))) {
-        registerProject(projectMap, wtPath)
-      }
+      if (pathExists(join(wtPath, '.git'))) registerProject(projectMap, wtPath)
     }
   }
 }
@@ -357,12 +487,11 @@ export function scanT3(opts: AdapterScanOptions): AdapterScanResult {
     }
   }
 
-  const dbV2 = join(roots.userdataDir, 'statev2.sqlite')
-  const dbLegacy = join(roots.userdataDir, 'state.sqlite')
-  if (isFile(dbV2)) {
-    scanT3Database(dbV2, projectMap, sessions, skipped, warnings)
-  } else if (isFile(dbLegacy)) {
-    scanT3Database(dbLegacy, projectMap, sessions, skipped, warnings)
+  const dbPath = ['statev2.sqlite', 'state.sqlite']
+    .map((name) => join(roots.userdataDir, name))
+    .find((path) => isFile(path))
+  if (dbPath) {
+    scanT3Database(dbPath, roots, opts.homeDir, projectMap, sessions, skipped, warnings)
   }
 
   scanT3Worktrees(roots.worktreesDir, projectMap)
@@ -372,13 +501,12 @@ export function scanT3(opts: AdapterScanOptions): AdapterScanResult {
     if (isFile(t3JsonPath)) {
       const content = safeReadText(t3JsonPath, 64 * 1024)
       if (content) {
-        const preview = content.replace(/\s+/g, ' ').trim().slice(0, 220)
         repoInitScripts.push({
           source: 't3',
           projectPath: project.path,
           filename: 't3.json',
           filePath: t3JsonPath,
-          preview,
+          preview: content.replace(/\s+/g, ' ').trim().slice(0, 220),
           defaultSelected: false,
         })
       }

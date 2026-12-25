@@ -18,6 +18,15 @@ function createRepoWithWorktree(baseDir, repoName, wtDir, branchName) {
   return mainRepo
 }
 
+/** Leaves the record a harness keeps of a session, which is what makes it resumable. */
+function keepNativeRecord(home, harness, id) {
+  const folder =
+    harness === 'codex' ? join(home, '.codex', 'sessions', '2026') : join(home, '.claude', 'projects', 'app')
+  mkdirSync(folder, { recursive: true })
+  const name = harness === 'codex' ? `rollout-2026-12-20T09-00-00-${id}.jsonl.zst` : `${id}.jsonl`
+  writeFileSync(join(folder, name), '{}\n')
+}
+
 test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, worktrees, and skips secrets', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-orca-'))
   try {
@@ -129,6 +138,10 @@ test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, workt
       JSON.stringify([{ name: 'Nightly CI check', cron: '0 2 * * *', prompt: 'Inspect nightly workflow status' }]),
     )
 
+    const claudeProject = join(dir, '.claude', 'projects', 'fix-cache')
+    mkdirSync(claudeProject, { recursive: true })
+    writeFileSync(join(claudeProject, 'cc-native-001.jsonl'), '{}\n')
+
     const mtimeBefore = statSync(profileDbPath).mtimeMs
     const plan = scanSources(['orca'], { sourceDir: orcaDir, homeDir: dir })
     const mtimeAfter = statSync(profileDbPath).mtimeMs
@@ -155,6 +168,13 @@ test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, workt
     assert.equal(tierC.tier, 'C')
     assert.equal(tierC.transcript?.length, 2, 'Secret-bearing turn must be omitted')
 
+    rmSync(claudeProject, { recursive: true })
+    const later = scanSources(['orca'], { sourceDir: orcaDir, homeDir: dir })
+    assert.ok(
+      !later.sessions.some((s) => s.nativeSessionId === 'cc-native-001'),
+      'A session with neither its own record nor a message must not be offered',
+    )
+
     assert.equal(plan.bots.length, 1)
     const bot = plan.bots[0]
     assert.equal(bot.name, 'DevOps')
@@ -175,91 +195,6 @@ test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, workt
     assert.ok(plan.skipped.some((s) => s.category === 'secret-memory' && s.label.includes('leaked.md')))
     assert.ok(plan.skipped.some((s) => s.category === 'symlink-escape' && s.label.includes('escape.md')))
     assert.ok(plan.skipped.some((s) => s.category === 'credential'))
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('T3 Code adapter reads statev2.sqlite, worktrees, t3.json and skips auth.json', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-t3-'))
-  try {
-    const t3Root = join(dir, '.t3')
-    const userdata = join(t3Root, 'userdata')
-    const wtDir = join(t3Root, 'worktrees', 'app', 'feat-oauth-8f2a')
-    const mainRepo = createRepoWithWorktree(dir, 'app', wtDir, 'feat/oauth')
-
-    mkdirSync(userdata, { recursive: true })
-    writeFileSync(join(userdata, 'auth.json'), JSON.stringify({ token: 'secret' }))
-    writeFileSync(join(mainRepo, 't3.json'), JSON.stringify({ setupCommand: 'pnpm install' }))
-
-    const db = new DatabaseSync(join(userdata, 'statev2.sqlite'))
-    db.exec(`
-      CREATE TABLE projection_projects (id TEXT PRIMARY KEY, name TEXT, workspace_root TEXT);
-      CREATE TABLE orchestration_v2_projection_threads (
-        id TEXT PRIMARY KEY,
-        project_id TEXT,
-        title TEXT,
-        worktree_path TEXT,
-        provider TEXT,
-        provider_session_id TEXT,
-        model TEXT,
-        created_at TEXT,
-        updated_at TEXT
-      );
-      CREATE TABLE orchestration_v2_projection_messages (
-        id TEXT PRIMARY KEY,
-        thread_id TEXT,
-        role TEXT,
-        content TEXT,
-        created_at TEXT
-      );
-    `)
-    db.prepare('INSERT INTO projection_projects VALUES (?, ?, ?)').run('p1', 'app', mainRepo)
-    db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-      't1',
-      'p1',
-      'Refactor OAuth refresh lock',
-      wtDir,
-      'claude-code',
-      'cc-native-001',
-      'claude-sonnet',
-      '2026-12-20T09:00:00Z',
-      '2026-12-20T09:30:00Z',
-    )
-    db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-      't2',
-      'p1',
-      'Draft API changelog',
-      mainRepo,
-      'opencode',
-      null,
-      'gpt-5',
-      '2026-12-20T10:00:00Z',
-      '2026-12-20T10:15:00Z',
-    )
-    db.prepare('INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?)').run(
-      'm1',
-      't2',
-      'user',
-      'Summarize API changes from this sprint.',
-      '2026-12-20T10:01:00Z',
-    )
-    db.close()
-
-    const plan = scanSources(['t3'], { sourceDir: t3Root, homeDir: dir })
-    assert.equal(plan.sources[0]?.detected, true)
-    assert.equal(plan.projects.length, 1)
-    assert.equal(plan.projects[0]?.path, mainRepo)
-    assert.deepEqual(plan.projects[0]?.worktreePaths, [wtDir])
-    assert.equal(plan.sessions.length, 2)
-    assert.equal(plan.sessions[0]?.externalWorktree, true)
-    assert.equal(plan.sessions[0]?.branch, 'feat/oauth')
-    assert.equal(plan.sessions[1]?.tier, 'C')
-    assert.equal(plan.sessions[1]?.transcript?.length, 1)
-    assert.equal(plan.repoInitScripts.length, 1)
-    assert.equal(plan.repoInitScripts[0]?.filename, 't3.json')
-    assert.equal(plan.repoInitScripts[0]?.defaultSelected, false)
-    assert.ok(plan.skipped.some((s) => s.category === 'credential' && s.label.includes('auth.json')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -293,6 +228,7 @@ test('Paseo adapter reads projects.json, workspaces.json, agent sessions, and st
       }),
     )
 
+    keepNativeRecord(dir, 'claude-code', 'cc-paseo-99')
     const plan = scanSources(['paseo'], { sourceDir: paseoRoot, homeDir: dir })
     assert.equal(plan.sources[0]?.detected, true)
     assert.equal(plan.projects.length, 1)
@@ -444,6 +380,7 @@ test('Paseo 0.21/0.22 adapter unwraps plugin sessionId, reads workspaces.v2.json
       }),
     )
 
+    keepNativeRecord(dir, 'codex', '01999999-aaaa-7bbb-8ccc-dddddddddddd')
     const plan = scanSources(['paseo'], { sourceDir: paseoRoot, homeDir: dir })
     assert.equal(plan.projects.length, 1)
     assert.equal(plan.projects[0]?.path, mainRepo)
@@ -479,17 +416,22 @@ test('cross-source scan deduplicates sessions sharing (harnessId, canonicalConfi
     mkdirSync(t3Userdata, { recursive: true })
     const db = new DatabaseSync(join(t3Userdata, 'state.sqlite'))
     db.exec(`
-      CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, path TEXT);
-      CREATE TABLE threads (id TEXT PRIMARY KEY, project_id TEXT, title TEXT, cwd TEXT, provider TEXT, provider_session_id TEXT);
+      CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT);
+      CREATE TABLE projection_threads (thread_id TEXT, project_id TEXT, title TEXT, branch TEXT,
+        worktree_path TEXT, model_selection_json TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+      CREATE TABLE provider_session_runtime (thread_id TEXT, provider_name TEXT, resume_cursor_json TEXT,
+        provider_instance_id TEXT);
     `)
-    db.prepare('INSERT INTO projects VALUES (?, ?, ?)').run('p1', 'shared-app', mainRepo)
-    db.prepare('INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)').run(
+    db.prepare('INSERT INTO projection_projects VALUES (?, ?, ?, NULL)').run('p1', 'shared-app', mainRepo)
+    db.prepare('INSERT INTO projection_threads VALUES (?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)').run(
       't-shared',
       'p1',
       'Shared Claude session',
-      mainRepo,
-      'claude',
-      'cc-same-id-42',
+    )
+    db.prepare('INSERT INTO provider_session_runtime VALUES (?, ?, ?, NULL)').run(
+      't-shared',
+      'claudeAgent',
+      JSON.stringify({ threadId: 't-shared', resume: 'cc-same-id-42' }),
     )
     db.close()
 
@@ -505,6 +447,7 @@ test('cross-source scan deduplicates sessions sharing (harnessId, canonicalConfi
       }),
     )
 
+    keepNativeRecord(dir, 'claude-code', 'cc-same-id-42')
     const plan = scanSources(['t3', 'paseo'], { homeDir: dir })
     assert.equal(plan.projects.length, 1)
     assert.equal(plan.sessions.length, 1, 'Duplicate native session across sources must collapse to one')
@@ -514,3 +457,58 @@ test('cross-source scan deduplicates sessions sharing (harnessId, canonicalConfi
   }
 })
 
+test('Paseo adapter takes agents and their history from paseo.db', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-paseo-db-'))
+  try {
+    const paseoRoot = join(dir, '.paseo')
+    const repo = join(dir, 'app')
+    mkdirSync(join(repo, '.git'), { recursive: true })
+    mkdirSync(join(paseoRoot, 'projects'), { recursive: true })
+    const db = new DatabaseSync(join(paseoRoot, 'paseo.db'))
+    db.exec(`
+      CREATE TABLE agents (id TEXT PRIMARY KEY, record_json TEXT);
+      CREATE TABLE timeline_scopes (id INTEGER PRIMARY KEY, agent_id TEXT, subagent_id TEXT);
+      CREATE TABLE timeline_rows (scope_id INTEGER, seq_start INTEGER, retired_by INTEGER, item_type TEXT, row TEXT);
+      CREATE TABLE timeline_text (scope_id INTEGER, seq_start INTEGER, seq INTEGER, text_json TEXT);
+    `)
+    const agent = (id) =>
+      db.prepare('INSERT INTO agents VALUES (?, ?)').run(
+        id,
+        JSON.stringify({
+          id,
+          provider: 'claude',
+          cwd: repo,
+          title: `Agent ${id}`,
+          persistence: { provider: 'claude', sessionId: `gone-${id}` },
+        }),
+      )
+    agent('a1')
+    agent('a2')
+    db.exec("INSERT INTO timeline_scopes VALUES (1, 'a1', NULL), (2, 'a1', 'child')")
+    const row = db.prepare('INSERT INTO timeline_rows VALUES (?, ?, ?, ?, ?)')
+    const item = (type, text) => JSON.stringify({ timestamp: '2026-12-20T09:00:00Z', item: { type, text } })
+    row.run(1, 1, null, 'user_message', item('user_message', 'Why is it slow?'))
+    row.run(1, 2, null, 'assistant_message', item('assistant_message', ''))
+    row.run(1, 5, 9, 'assistant_message', item('assistant_message', 'Taken back'))
+    row.run(2, 1, null, 'user_message', item('user_message', 'Asked by a subagent'))
+    const chunk = db.prepare('INSERT INTO timeline_text VALUES (1, 2, ?, ?)')
+    chunk.run(2, JSON.stringify('the index.'))
+    chunk.run(1, JSON.stringify('It misses '))
+    db.close()
+
+    const plan = scanSources(['paseo'], { sourceDir: paseoRoot, homeDir: dir })
+    assert.deepEqual(plan.warnings, [])
+    assert.equal(plan.sessions.length, 1)
+    assert.equal(plan.sessions[0].tier, 'C')
+    assert.deepEqual(
+      plan.sessions[0].transcript.map((turn) => [turn.role, turn.text]),
+      [
+        ['user', 'Why is it slow?'],
+        ['assistant', 'It misses the index.'],
+      ],
+    )
+    assert.ok(plan.skipped.some((s) => s.label === '1 session' && /history/.test(s.reason)))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

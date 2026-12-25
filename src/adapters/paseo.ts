@@ -1,11 +1,11 @@
 import { readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
 import type {
   AdapterScanOptions,
   AdapterScanResult,
   MigratedProject,
   MigratedSession,
-  MigratedTranscriptTurn,
   MigrationWarning,
   SkippedItem,
 } from '../contract.js'
@@ -13,14 +13,19 @@ import {
   canonicalizePath,
   isDirectory,
   isFile,
+  listColumns,
+  listTables,
   makeSessionDedupeKey,
   normalizeHarnessId,
+  openSqliteReadOnly,
   pathExists,
   resolveGitAttribution,
   safeReadJson,
   slugify,
 } from '../fs-utils.js'
+import { NativeSessions } from '../native-files.js'
 import { detectSecretInText, isCredentialPath, isSafeSubpath } from '../security.js'
+import { counted, TranscriptBuilder } from '../transcript.js'
 
 interface PaseoRoots {
   rootDir: string
@@ -204,6 +209,62 @@ function scanObjectForCredentials(
   }
 }
 
+/** `paseo.db`: the history of each agent, and from Paseo 0.23 the agents themselves. */
+class PaseoDatabase {
+  private readonly tables: Set<string>
+
+  constructor(private readonly db: DatabaseSync) {
+    this.tables = listTables(db)
+  }
+
+  agents(): Array<Record<string, unknown>> {
+    if (!this.tables.has('agents') || !listColumns(this.db, 'agents').has('record_json')) return []
+    const records: Array<Record<string, unknown>> = []
+    for (const row of this.db.prepare('SELECT record_json FROM agents').iterate() as Iterable<{
+      record_json: string
+    }>) {
+      try {
+        const parsed = asRecord(JSON.parse(row.record_json))
+        if (parsed) records.push(parsed)
+      } catch {
+        // One unreadable record does not hold the others back.
+      }
+    }
+    return records
+  }
+
+  /** Adds the agent's own messages, the newest first. A streamed reply is kept in chunks. */
+  readHistory(agentId: string, transcript: TranscriptBuilder): void {
+    if (!['timeline_scopes', 'timeline_rows', 'timeline_text'].every((t) => this.tables.has(t))) return
+    const scope = this.db
+      .prepare('SELECT id FROM timeline_scopes WHERE agent_id = ? AND subagent_id IS NULL')
+      .get(agentId) as { id: number } | undefined
+    if (!scope) return
+    const chunks = this.db.prepare(
+      'SELECT text_json FROM timeline_text WHERE scope_id = ? AND seq_start = ? ORDER BY seq',
+    )
+    const rows = this.db
+      .prepare(
+        'SELECT seq_start, item_type, row FROM timeline_rows WHERE scope_id = ? AND retired_by IS NULL ' +
+          "AND item_type IN ('user_message', 'assistant_message') ORDER BY seq_start DESC",
+      )
+      .iterate(scope.id) as Iterable<{ seq_start: number; item_type: string; row: string }>
+    for (const row of rows) {
+      const parsed = asRecord(JSON.parse(row.row))
+      const item = asRecord(parsed?.item)
+      const own = item && typeof item.text === 'string' ? item.text : ''
+      const text =
+        own ||
+        (chunks.all(scope.id, row.seq_start) as Array<{ text_json: string }>)
+          .map((chunk) => String(JSON.parse(chunk.text_json)))
+          .join('')
+      const role = row.item_type === 'user_message' ? 'user' : 'assistant'
+      const at = parsed ? (pickStr(parsed, ['timestamp']) ?? undefined) : undefined
+      if (!transcript.addOlder(role, text, at)) return
+    }
+  }
+}
+
 export function detectPaseo(opts: AdapterScanOptions): AdapterScanResult['detected'] {
   const roots = resolvePaseoRoots(opts)
   const foundPaths = roots.inspectedPaths.filter((p) => pathExists(p))
@@ -302,124 +363,185 @@ export function scanPaseo(opts: AdapterScanOptions): AdapterScanResult {
     }
   }
 
-  // Walk ~/.paseo/agents/<group>/*.json
-  if (isDirectory(roots.agentsDir) && isSafeSubpath(roots.rootDir, roots.agentsDir)) {
-    const visitAgentJson = (filePath: string, groupName: string): void => {
-      if (!isSafeSubpath(roots.agentsDir, filePath)) {
-        skipped.push({
-          source: 'paseo',
-          category: 'symlink-escape',
-          label: filePath,
-          reason: 'Symlink escapes Paseo agents directory',
-          path: filePath,
-        })
-        return
-      }
-      const parsed = safeReadJson(filePath)
-      if (!parsed || typeof parsed !== 'object') return
-      const records = Array.isArray(parsed)
-        ? parsed.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
-        : [parsed as Record<string, unknown>]
-
-      for (const rec of records) {
-        if (rec.internal === true || pickStr(rec, ['deletedAt']) !== null || rec.deleted === true) {
-          continue
-        }
-        scanObjectForCredentials(rec, `agents/${groupName}/${basename(filePath)}`, skipped)
-        const cwd = pickStr(rec, ['cwd', 'workingDirectory', 'workspacePath', 'worktreePath', 'projectPath'])
-        if (!cwd || isCredentialPath(cwd)) continue
-
-        const attr = registerProject(projectMap, cwd)
-        const harnessId = normalizeHarnessId(extractProvider(rec) ?? groupName)
-        const nativeSessionId = extractNativeSessionId(rec)
-        const configDirRaw = pickStr(rec, ['configDir', 'configHome'])
-        const canonicalConfigDir =
-          configDirRaw && !isCredentialPath(configDirRaw) ? canonicalizePath(configDirRaw) : null
-
-        const rawMessages = Array.isArray(rec.messages) ? rec.messages : []
-        const transcript: MigratedTranscriptTurn[] = []
-        for (const m of rawMessages) {
-          if (!m || typeof m !== 'object') continue
-          const mr = m as Record<string, unknown>
-          const roleRaw = (pickStr(mr, ['role', 'author']) ?? '').toLowerCase()
-          const role: 'user' | 'assistant' | null =
-            roleRaw === 'user' || roleRaw === 'human'
-              ? 'user'
-              : roleRaw === 'assistant' || roleRaw === 'agent'
-                ? 'assistant'
-                : null
-          const text = pickStr(mr, ['text', 'content', 'message'])
-          if (!role || !text) continue
-          if (detectSecretInText(text)) {
-            skipped.push({
-              source: 'paseo',
-              category: 'credential',
-              label: `Message in ${basename(filePath)}`,
-              reason: 'Message matched a secret pattern and was omitted',
-            })
-            continue
-          }
-          transcript.push({ role, text: text.slice(0, 8000) })
-        }
-
-        const title =
-          pickStr(rec, ['title', 'name', 'summary']) ??
-          transcript.find((t) => t.role === 'user')?.text.slice(0, 80) ??
-          `Paseo session (${basename(cwd)})`
-        const model = extractModel(rec)
-        const branch = pickStr(rec, ['branch', 'gitBranch']) ?? attr.branch
-        const tier = nativeSessionId ? 'A' : 'C'
-
-        sessions.push({
-          dedupeKey: makeSessionDedupeKey(
-            harnessId,
-            canonicalConfigDir,
-            nativeSessionId,
-            `paseo:${groupName}:${basename(filePath)}:${sessions.length}`,
-          ),
-          source: 'paseo',
-          harnessId,
-          canonicalConfigDir,
-          nativeSessionId,
-          title,
-          cwd: canonicalizePath(cwd),
-          projectRoot: attr.projectRoot,
-          externalWorktree: attr.isWorktree,
-          ...(branch ? { branch } : {}),
-          tier,
-          ...(model ? { model } : {}),
-          createdAt: pickStr(rec, ['createdAt', 'created_at']) ?? undefined,
-          updatedAt:
-            pickStr(rec, ['updatedAt', 'updated_at', 'lastActivityAt', 'lastUserMessageAt', 'lastActiveAt']) ??
-            undefined,
-          turnCount: transcript.length > 0 ? transcript.length : undefined,
-          ...(tier === 'C' && transcript.length > 0 ? { transcript: transcript.slice(0, 200) } : {}),
-        })
-      }
-    }
-
+  const dbPath = join(roots.rootDir, 'paseo.db')
+  let handle: ReturnType<typeof openSqliteReadOnly> | null = null
+  let database: PaseoDatabase | null = null
+  const databaseFailed = (err: unknown): void => {
+    warnings.push({
+      source: 'paseo',
+      code: 'paseo-db-read-error',
+      message: err instanceof Error ? err.message : String(err),
+      path: dbPath,
+    })
+  }
+  if (isFile(dbPath) && isSafeSubpath(roots.rootDir, dbPath)) {
     try {
-      for (const entry of readdirSync(roots.agentsDir).sort()) {
-        const entryPath = join(roots.agentsDir, entry)
-        if (!isSafeSubpath(roots.agentsDir, entryPath)) continue
-        if (isFile(entryPath) && entry.endsWith('.json')) {
-          visitAgentJson(entryPath, 'default')
-        } else if (isDirectory(entryPath)) {
-          for (const sub of readdirSync(entryPath).sort()) {
-            if (!sub.endsWith('.json')) continue
-            visitAgentJson(join(entryPath, sub), entry)
-          }
-        }
-      }
+      handle = openSqliteReadOnly(dbPath)
+      database = new PaseoDatabase(handle.db)
     } catch (err) {
-      warnings.push({
-        source: 'paseo',
-        code: 'agents-dir-read-error',
-        message: err instanceof Error ? err.message : String(err),
-        path: roots.agentsDir,
-      })
+      databaseFailed(err)
     }
   }
+
+  const native = new NativeSessions(opts.homeDir)
+  const seenAgents = new Set<string>()
+  let withoutHistory = 0
+  const addAgent = (rec: Record<string, unknown>, groupName: string, label: string): void => {
+    if (rec.internal === true || pickStr(rec, ['deletedAt']) !== null || rec.deleted === true) return
+    const agentId = pickStr(rec, ['id', 'agentId'])
+    if (agentId) {
+      if (seenAgents.has(agentId)) return
+      seenAgents.add(agentId)
+    }
+    scanObjectForCredentials(rec, label, skipped)
+    const cwd = pickStr(rec, ['cwd', 'workingDirectory', 'workspacePath', 'worktreePath', 'projectPath'])
+    if (!cwd || isCredentialPath(cwd)) return
+
+    const harnessId = normalizeHarnessId(extractProvider(rec) ?? groupName)
+    const nativeSessionId = extractNativeSessionId(rec)
+    const configDirRaw = pickStr(rec, ['configDir', 'configHome'])
+    const canonicalConfigDir =
+      configDirRaw && !isCredentialPath(configDirRaw) ? canonicalizePath(configDirRaw) : null
+
+    // Kettu resumes a session from the harness's own record. `null`: it cannot be looked up here.
+    const recorded = nativeSessionId
+      ? native.has(harnessId, canonicalConfigDir, nativeSessionId)
+      : false
+    const transcript = new TranscriptBuilder()
+    if (recorded !== true) {
+      const messages = Array.isArray(rec.messages) ? [...rec.messages].reverse() : []
+      for (const message of messages) {
+        const m = asRecord(message)
+        const author = m ? (pickStr(m, ['role', 'author']) ?? '').toLowerCase() : ''
+        const text = m ? pickStr(m, ['text', 'content', 'message']) : null
+        const role = ['user', 'human'].includes(author)
+          ? 'user'
+          : ['assistant', 'agent'].includes(author)
+            ? 'assistant'
+            : null
+        if (role && text && !transcript.addOlder(role, text)) break
+      }
+      if (agentId && database && transcript.turns().length === 0) {
+        try {
+          database.readHistory(agentId, transcript)
+        } catch (err) {
+          databaseFailed(err)
+          database = null
+        }
+      }
+    }
+    const turns = transcript.turns()
+    const resumable = recorded === true || (recorded === null && turns.length === 0)
+    if (!resumable && turns.length === 0) {
+      withoutHistory++
+      return
+    }
+    if (transcript.omitted > 0) {
+      skipped.push({
+        source: 'paseo',
+        category: 'credential',
+        label,
+        reason: `${transcript.omitted} messages matched a secret pattern and were omitted`,
+      })
+    }
+
+    const attr = resolveGitAttribution(cwd)
+    if (isDirectory(attr.projectRoot)) registerProject(projectMap, cwd)
+    const storedTitle =
+      pickStr(rec, ['title', 'name', 'summary']) ?? pickStr(asRecord(rec.config) ?? {}, ['title'])
+    const title =
+      (storedTitle && !detectSecretInText(storedTitle) ? storedTitle : null) ??
+      turns.find((t) => t.role === 'user')?.text.slice(0, 80) ??
+      `Paseo session (${basename(cwd)})`
+    const model = extractModel(rec)
+    const branch = pickStr(rec, ['branch', 'gitBranch']) ?? attr.branch
+    sessions.push({
+      dedupeKey: makeSessionDedupeKey(
+        harnessId,
+        canonicalConfigDir,
+        nativeSessionId,
+        `paseo:${agentId ?? `${label}:${sessions.length}`}`,
+      ),
+      source: 'paseo',
+      harnessId,
+      canonicalConfigDir,
+      nativeSessionId,
+      title,
+      cwd: canonicalizePath(cwd),
+      projectRoot: attr.projectRoot,
+      externalWorktree: attr.isWorktree,
+      ...(branch ? { branch } : {}),
+      tier: resumable ? 'A' : 'C',
+      ...(model ? { model } : {}),
+      createdAt: pickStr(rec, ['createdAt', 'created_at']) ?? undefined,
+      updatedAt:
+        pickStr(rec, ['updatedAt', 'updated_at', 'lastActivityAt', 'lastUserMessageAt', 'lastActiveAt']) ??
+        undefined,
+      ...(resumable ? {} : { turnCount: turns.length, transcript: turns }),
+    })
+  }
+
+  try {
+    // Once Paseo has moved its agents into the database, that is where the current ones are.
+    if (database) {
+      try {
+        for (const rec of database.agents()) addAgent(rec, 'default', `Agent ${pickStr(rec, ['id']) ?? ''}`)
+      } catch (err) {
+        databaseFailed(err)
+      }
+    }
+
+    // Before that, ~/.paseo/agents/<group>/*.json
+    if (isDirectory(roots.agentsDir) && isSafeSubpath(roots.rootDir, roots.agentsDir)) {
+      const visitAgentJson = (filePath: string, groupName: string): void => {
+        if (!isSafeSubpath(roots.agentsDir, filePath)) {
+          skipped.push({
+            source: 'paseo',
+            category: 'symlink-escape',
+            label: filePath,
+            reason: 'Symlink escapes Paseo agents directory',
+            path: filePath,
+          })
+          return
+        }
+        const parsed = safeReadJson(filePath)
+        for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+          const rec = asRecord(item)
+          if (rec) addAgent(rec, groupName, `agents/${groupName}/${basename(filePath)}`)
+        }
+      }
+
+      try {
+        for (const entry of readdirSync(roots.agentsDir).sort()) {
+          const entryPath = join(roots.agentsDir, entry)
+          if (!isSafeSubpath(roots.agentsDir, entryPath)) continue
+          if (isFile(entryPath) && entry.endsWith('.json')) {
+            visitAgentJson(entryPath, 'default')
+          } else if (isDirectory(entryPath)) {
+            for (const sub of readdirSync(entryPath).sort()) {
+              if (!sub.endsWith('.json')) continue
+              visitAgentJson(join(entryPath, sub), entry)
+            }
+          }
+        }
+      } catch (err) {
+        warnings.push({
+          source: 'paseo',
+          code: 'agents-dir-read-error',
+          message: err instanceof Error ? err.message : String(err),
+          path: roots.agentsDir,
+        })
+      }
+    }
+  } finally {
+    handle?.cleanup()
+  }
+  const leftOut = (count: number, reason: string): void => {
+    if (count > 0) {
+      skipped.push({ source: 'paseo', category: 'unsupported', label: counted(count, 'session'), reason })
+    }
+  }
+  leftOut(withoutHistory, 'Their history is no longer on this computer')
 
   return {
     detected,
