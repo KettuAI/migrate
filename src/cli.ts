@@ -121,7 +121,7 @@ function main(): void {
   if (parsed.command === 'scan') {
     const plan = scanSources(sources, overrides)
     if (parsed.flags.json) {
-      process.stdout.write(JSON.stringify(plan, null, 2) + '\n')
+      process.stdout.write(JSON.stringify(plan) + '\n')
     } else {
       process.stdout.write(
         `Scanned ${sources.join(', ')}: ${plan.projects.length} projects, ${plan.sessions.length} sessions, ${plan.bots.length} bots, ${plan.repoInitScripts.length} repo init scripts, ${plan.skipped.length} skipped.\n`,

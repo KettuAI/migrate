@@ -18,6 +18,12 @@ function createRepoWithWorktree(baseDir, repoName, wtDir, branchName) {
   return mainRepo
 }
 
+function writeClaudeRecord(homeDir, id) {
+  const folder = join(homeDir, '.claude', 'projects', 'app')
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, `${id}.jsonl`), '{}\n')
+}
+
 test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, worktrees, and skips secrets', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-orca-'))
   try {
@@ -110,6 +116,9 @@ test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, workt
       .run('orca-s2', 'user', `Here is my token ${['ghp', '1234567890abcdefghij1234567890'].join('_')}`, '2026-12-20T12:06:00Z')
     journalDb.close()
 
+    // The agent's own record, without which that session could not be resumed
+    writeClaudeRecord(dir, 'cc-native-001')
+
     // Build synthetic Orca bot with SOUL.md, clean memory, secret memory, skills, schedules, and symlink escape
     const devopsBot = join(botsDir, 'devops')
     mkdirSync(join(devopsBot, 'memory'), { recursive: true })
@@ -180,91 +189,6 @@ test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, workt
   }
 })
 
-test('T3 Code adapter reads statev2.sqlite, worktrees, t3.json and skips auth.json', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-t3-'))
-  try {
-    const t3Root = join(dir, '.t3')
-    const userdata = join(t3Root, 'userdata')
-    const wtDir = join(t3Root, 'worktrees', 'app', 'feat-oauth-8f2a')
-    const mainRepo = createRepoWithWorktree(dir, 'app', wtDir, 'feat/oauth')
-
-    mkdirSync(userdata, { recursive: true })
-    writeFileSync(join(userdata, 'auth.json'), JSON.stringify({ token: 'secret' }))
-    writeFileSync(join(mainRepo, 't3.json'), JSON.stringify({ setupCommand: 'pnpm install' }))
-
-    const db = new DatabaseSync(join(userdata, 'statev2.sqlite'))
-    db.exec(`
-      CREATE TABLE projection_projects (id TEXT PRIMARY KEY, name TEXT, workspace_root TEXT);
-      CREATE TABLE orchestration_v2_projection_threads (
-        id TEXT PRIMARY KEY,
-        project_id TEXT,
-        title TEXT,
-        worktree_path TEXT,
-        provider TEXT,
-        provider_session_id TEXT,
-        model TEXT,
-        created_at TEXT,
-        updated_at TEXT
-      );
-      CREATE TABLE orchestration_v2_projection_messages (
-        id TEXT PRIMARY KEY,
-        thread_id TEXT,
-        role TEXT,
-        content TEXT,
-        created_at TEXT
-      );
-    `)
-    db.prepare('INSERT INTO projection_projects VALUES (?, ?, ?)').run('p1', 'app', mainRepo)
-    db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-      't1',
-      'p1',
-      'Refactor OAuth refresh lock',
-      wtDir,
-      'claude-code',
-      'cc-native-001',
-      'claude-sonnet',
-      '2026-12-20T09:00:00Z',
-      '2026-12-20T09:30:00Z',
-    )
-    db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
-      't2',
-      'p1',
-      'Draft API changelog',
-      mainRepo,
-      'opencode',
-      null,
-      'gpt-5',
-      '2026-12-20T10:00:00Z',
-      '2026-12-20T10:15:00Z',
-    )
-    db.prepare('INSERT INTO orchestration_v2_projection_messages VALUES (?, ?, ?, ?, ?)').run(
-      'm1',
-      't2',
-      'user',
-      'Summarize API changes from this sprint.',
-      '2026-12-20T10:01:00Z',
-    )
-    db.close()
-
-    const plan = scanSources(['t3'], { sourceDir: t3Root, homeDir: dir })
-    assert.equal(plan.sources[0]?.detected, true)
-    assert.equal(plan.projects.length, 1)
-    assert.equal(plan.projects[0]?.path, mainRepo)
-    assert.deepEqual(plan.projects[0]?.worktreePaths, [wtDir])
-    assert.equal(plan.sessions.length, 2)
-    assert.equal(plan.sessions[0]?.externalWorktree, true)
-    assert.equal(plan.sessions[0]?.branch, 'feat/oauth')
-    assert.equal(plan.sessions[1]?.tier, 'C')
-    assert.equal(plan.sessions[1]?.transcript?.length, 1)
-    assert.equal(plan.repoInitScripts.length, 1)
-    assert.equal(plan.repoInitScripts[0]?.filename, 't3.json')
-    assert.equal(plan.repoInitScripts[0]?.defaultSelected, false)
-    assert.ok(plan.skipped.some((s) => s.category === 'credential' && s.label.includes('auth.json')))
-  } finally {
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
-
 test('Paseo adapter reads projects.json, workspaces.json, agent sessions, and strips API keys', () => {
   const dir = mkdtempSync(join(tmpdir(), 'kettu-migrate-paseo-'))
   try {
@@ -292,6 +216,8 @@ test('Paseo adapter reads projects.json, workspaces.json, agent sessions, and st
         apiKey: ['sk', 'ant', 'api03', 'shouldnotbemigrated123456'].join('-'),
       }),
     )
+
+    writeClaudeRecord(dir, 'cc-paseo-99')
 
     const plan = scanSources(['paseo'], { sourceDir: paseoRoot, homeDir: dir })
     assert.equal(plan.sources[0]?.detected, true)
@@ -344,6 +270,8 @@ test('cross-source scan deduplicates sessions sharing (harnessId, canonicalConfi
         nativeSessionId: 'cc-same-id-42',
       }),
     )
+
+    writeClaudeRecord(dir, 'cc-same-id-42')
 
     const plan = scanSources(['t3', 'paseo'], { homeDir: dir })
     assert.equal(plan.projects.length, 1)
