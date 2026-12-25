@@ -49,6 +49,88 @@ function pickStr(obj: Record<string, unknown>, keys: string[]): string | null {
   return null
 }
 
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+}
+
+function isArchivedOrDeleted(rec: Record<string, unknown>): boolean {
+  return (
+    pickStr(rec, ['archivedAt', 'deletedAt']) !== null ||
+    rec.archived === true ||
+    rec.deleted === true
+  )
+}
+
+function unwrapPluginSessionId(raw: string): string {
+  if (!raw.startsWith('plugin:')) return raw
+  try {
+    const parsed = asRecord(JSON.parse(raw.slice('plugin:'.length)))
+    if (!parsed) return raw
+    const data = asRecord(parsed.data)
+    const nested = (data && pickStr(data, ['sessionId', 'threadId', 'id'])) ?? pickStr(parsed, ['sessionId', 'threadId'])
+    return nested ?? raw
+  } catch {
+    return raw
+  }
+}
+
+function extractNativeSessionId(rec: Record<string, unknown>): string | null {
+  const direct = pickStr(rec, [
+    'nativeSessionId',
+    'providerSessionId',
+    'externalSessionId',
+    'cliSessionId',
+    'sessionId',
+  ])
+  if (direct) return unwrapPluginSessionId(direct)
+
+  const persistence = asRecord(rec.persistence)
+  const persMeta = persistence ? asRecord(persistence.metadata) : null
+  const ppp = persMeta ? asRecord(persMeta.pluginProviderPersistence) : null
+  const pppData = ppp ? asRecord(ppp.data) : null
+  if (pppData) {
+    const fromPlugin = pickStr(pppData, ['sessionId', 'threadId'])
+    if (fromPlugin) return fromPlugin
+  }
+
+  const runtimeInfo = asRecord(rec.runtimeInfo)
+  const topMeta = asRecord(rec.metadata)
+  const candidates = [
+    persistence ? pickStr(persistence, ['nativeHandle', 'sessionId']) : null,
+    persMeta ? pickStr(persMeta, ['threadId', 'sessionId']) : null,
+    runtimeInfo ? pickStr(runtimeInfo, ['sessionId', 'threadId']) : null,
+    topMeta ? pickStr(topMeta, ['sessionId', 'threadId']) : null,
+  ]
+  for (const c of candidates) {
+    if (c) return unwrapPluginSessionId(c)
+  }
+  return null
+}
+
+function extractModel(rec: Record<string, unknown>): string | undefined {
+  const config = asRecord(rec.config)
+  const runtimeInfo = asRecord(rec.runtimeInfo)
+  const persistence = asRecord(rec.persistence)
+  const persMeta = persistence ? asRecord(persistence.metadata) : null
+  return (
+    pickStr(rec, ['model', 'modelId']) ??
+    (config ? pickStr(config, ['model', 'modelId']) : null) ??
+    (runtimeInfo ? pickStr(runtimeInfo, ['model', 'modelId']) : null) ??
+    (persMeta ? pickStr(persMeta, ['model', 'modelId']) : null) ??
+    undefined
+  )
+}
+
+function extractProvider(rec: Record<string, unknown>): string | null {
+  const runtimeInfo = asRecord(rec.runtimeInfo)
+  const persistence = asRecord(rec.persistence)
+  return (
+    pickStr(rec, ['harness', 'provider', 'agent', 'agentType', 'cli']) ??
+    (runtimeInfo ? pickStr(runtimeInfo, ['provider', 'harness']) : null) ??
+    (persistence ? pickStr(persistence, ['provider', 'harness']) : null)
+  )
+}
+
 function asRecords(parsed: unknown, preferredArrayKeys: string[]): Array<Record<string, unknown>> {
   if (Array.isArray(parsed)) {
     return parsed.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
@@ -163,6 +245,8 @@ export function scanPaseo(opts: AdapterScanOptions): AdapterScanResult {
     }
   }
 
+  const activeProjectIds = new Set<string>()
+  let hasProjectIds = false
   const projectsFile = join(roots.projectsDir, 'projects.json')
   if (isFile(projectsFile) && isSafeSubpath(roots.rootDir, projectsFile)) {
     const parsed = safeReadJson(projectsFile)
@@ -175,8 +259,12 @@ export function scanPaseo(opts: AdapterScanOptions): AdapterScanResult {
       })
     } else {
       for (const rec of asRecords(parsed, ['projects', 'items'])) {
+        const projectId = pickStr(rec, ['projectId', 'id'])
+        if (projectId) hasProjectIds = true
+        if (isArchivedOrDeleted(rec)) continue
+        if (projectId) activeProjectIds.add(projectId)
         const p = pickStr(rec, ['path', 'rootPath', 'repoPath', 'directory', 'cwd'])
-        const name = pickStr(rec, ['name', 'title']) ?? undefined
+        const name = pickStr(rec, ['customName', 'displayName', 'name', 'title']) ?? undefined
         if (p && !isCredentialPath(p)) {
           registerProject(projectMap, p, name)
         }
@@ -184,20 +272,29 @@ export function scanPaseo(opts: AdapterScanOptions): AdapterScanResult {
     }
   }
 
-  const workspacesFile = join(roots.projectsDir, 'workspaces.json')
-  if (isFile(workspacesFile) && isSafeSubpath(roots.rootDir, workspacesFile)) {
+  const wsV2File = join(roots.projectsDir, 'workspaces.v2.json')
+  const wsLegacyFile = join(roots.projectsDir, 'workspaces.json')
+  const workspacesFile = isFile(wsV2File) ? wsV2File : isFile(wsLegacyFile) ? wsLegacyFile : null
+  if (workspacesFile && isSafeSubpath(roots.rootDir, workspacesFile)) {
     const parsed = safeReadJson(workspacesFile)
     if (parsed == null) {
       warnings.push({
         source: 'paseo',
         code: 'workspaces-json-invalid',
-        message: 'Could not parse workspaces.json',
+        message: `Could not parse ${basename(workspacesFile)}`,
         path: workspacesFile,
       })
     } else {
       for (const rec of asRecords(parsed, ['workspaces', 'items'])) {
-        const p = pickStr(rec, ['path', 'worktreePath', 'workspacePath', 'cwd', 'directory'])
-        const name = pickStr(rec, ['name', 'title']) ?? undefined
+        if (isArchivedOrDeleted(rec)) continue
+        const wsProjectId = pickStr(rec, ['projectId'])
+        if (wsProjectId && hasProjectIds && !activeProjectIds.has(wsProjectId)) {
+          continue
+        }
+        const p = pickStr(rec, ['cwd', 'path', 'worktreePath', 'workspacePath', 'directory'])
+        const branchName = pickStr(rec, ['branch'])
+        const rawName = pickStr(rec, ['name', 'title']) ?? undefined
+        const name = rawName && rawName !== branchName ? rawName : undefined
         if (p && !isCredentialPath(p)) {
           registerProject(projectMap, p, name)
         }
@@ -225,21 +322,16 @@ export function scanPaseo(opts: AdapterScanOptions): AdapterScanResult {
         : [parsed as Record<string, unknown>]
 
       for (const rec of records) {
+        if (rec.internal === true || pickStr(rec, ['deletedAt']) !== null || rec.deleted === true) {
+          continue
+        }
         scanObjectForCredentials(rec, `agents/${groupName}/${basename(filePath)}`, skipped)
         const cwd = pickStr(rec, ['cwd', 'workingDirectory', 'workspacePath', 'worktreePath', 'projectPath'])
         if (!cwd || isCredentialPath(cwd)) continue
 
         const attr = registerProject(projectMap, cwd)
-        const harnessId = normalizeHarnessId(
-          pickStr(rec, ['harness', 'provider', 'agent', 'agentType', 'cli']) ?? groupName,
-        )
-        const nativeSessionId = pickStr(rec, [
-          'nativeSessionId',
-          'providerSessionId',
-          'externalSessionId',
-          'cliSessionId',
-          'sessionId',
-        ])
+        const harnessId = normalizeHarnessId(extractProvider(rec) ?? groupName)
+        const nativeSessionId = extractNativeSessionId(rec)
         const configDirRaw = pickStr(rec, ['configDir', 'configHome'])
         const canonicalConfigDir =
           configDirRaw && !isCredentialPath(configDirRaw) ? canonicalizePath(configDirRaw) : null
@@ -274,7 +366,7 @@ export function scanPaseo(opts: AdapterScanOptions): AdapterScanResult {
           pickStr(rec, ['title', 'name', 'summary']) ??
           transcript.find((t) => t.role === 'user')?.text.slice(0, 80) ??
           `Paseo session (${basename(cwd)})`
-        const model = pickStr(rec, ['model', 'modelId']) ?? undefined
+        const model = extractModel(rec)
         const branch = pickStr(rec, ['branch', 'gitBranch']) ?? attr.branch
         const tier = nativeSessionId ? 'A' : 'C'
 
@@ -297,7 +389,9 @@ export function scanPaseo(opts: AdapterScanOptions): AdapterScanResult {
           tier,
           ...(model ? { model } : {}),
           createdAt: pickStr(rec, ['createdAt', 'created_at']) ?? undefined,
-          updatedAt: pickStr(rec, ['updatedAt', 'updated_at', 'lastActiveAt']) ?? undefined,
+          updatedAt:
+            pickStr(rec, ['updatedAt', 'updated_at', 'lastActivityAt', 'lastUserMessageAt', 'lastActiveAt']) ??
+            undefined,
           turnCount: transcript.length > 0 ? transcript.length : undefined,
           ...(tier === 'C' && transcript.length > 0 ? { transcript: transcript.slice(0, 200) } : {}),
         })
