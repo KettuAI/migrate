@@ -337,6 +337,7 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
         providerHandleChain: [{ linkId: 'l', handle: { transport: 'acp', agent: 'kiro', nativeId: 'k1' } }],
       }),
     )
+    item('s9', message('user', 'Asked another agent'))
 
     const plan = scan()
     db.close()
@@ -362,6 +363,7 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
     assert.ok(s3.transcript[0].timestamp < s3.transcript[1].timestamp)
     assert.deepEqual([s4.tier, s4.canonicalConfigDir, s4.transcript.length], ['C', null, 1])
     assert.deepEqual([s9.harnessId, s9.cwd, s9.tier, s9.nativeSessionId], ['kiro', home, 'A', 'k1'])
+    assert.equal(s9.transcript[0].text, 'Asked another agent', 'Its text comes too, should the record be gone')
 
     assert.deepEqual(plan.projects.map((p) => p.path), [repo])
     for (const label of ['1 chat', '1 empty session', 'Orca chat s3']) {

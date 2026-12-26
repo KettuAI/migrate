@@ -1,6 +1,6 @@
 {
   "name": "@kettu/migrate",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "On-demand, read-only pure-JS migrator for bringing projects, sessions, and bots into Kettu",
   "type": "module",
   "license": "MIT",

@@ -339,7 +339,7 @@ function readEarlierSessions(
     const resumable = found === true || (found === null && !isolated)
 
     const transcript = new TranscriptBuilder()
-    if (!resumable && newestFirst) {
+    if (found !== true && newestFirst) {
       for (const item of newestFirst.iterate(recId) as Iterable<Row>) {
         const message = readEarlierMessage(item)
         if (message && !transcript.addOlder(message.role, message.text, message.at)) break
@@ -383,7 +383,7 @@ function readEarlierSessions(
       ...(model ? { model } : {}),
       createdAt: toIso(row.created_at),
       updatedAt: toIso(row.updated_at ?? row.last_active_at ?? row.created_at),
-      ...(resumable ? {} : { turnCount: turns.length, transcript: turns }),
+      ...(turns.length > 0 ? { turnCount: turns.length, transcript: turns } : {}),
     })
   }
   if (empty > 0) {

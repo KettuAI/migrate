@@ -210,8 +210,14 @@ test('Paseo after 0.22: takes agents and workspaces from paseo.db, and each agen
     writeJson(join(root, 'projects', 'projects.json'), [project('app', repo)])
     writeJson(join(root, 'projects', 'workspaces.v2.json'), [workspace('w-stale', 'gone', join(home, 'code'))])
     const child = { labels: { 'paseo.parent-agent-id': 'a' } }
+    const removed = join(home, 'code', 'removed')
+    mkdirSync(removed)
     const store = createDatabase(root, {
-      workspaces: [workspace('w1', 'app', repo), workspace('w2', 'app', repo, { archivedAt: T2 })],
+      workspaces: [
+        workspace('w1', 'app', repo),
+        workspace('w2', 'app', repo, { archivedAt: T2 }),
+        workspace('w3', 'removed', removed),
+      ],
       agents: [
         agent('a', repo, { workspaceId: 'w1', title: 'Renamed', ...handle('claude', CLAUDE_ID) }),
         agent('hidden', repo, { workspaceId: 'w1', internal: true, ...handle('opencode', 'i') }),
@@ -219,8 +225,11 @@ test('Paseo after 0.22: takes agents and workspaces from paseo.db, and each agen
         agent('child', repo, { workspaceId: 'w1', ...child, ...handle('opencode', 'c') }),
         // Alone in its workspace, so Paseo lists it there.
         agent('elsewhere', repo, { workspaceId: 'w2', ...child, ...handle('opencode', 'ses_1') }),
+        agent('left', removed, { workspaceId: 'w3', ...handle('opencode', 'ses_3') }),
       ],
     })
+    store.history('a', [{ user: 'Claude Code has this itself' }])
+    store.history('elsewhere', [{ user: 'Asked another agent' }])
     store.db.prepare("INSERT INTO agents VALUES ('bad', 'claude', '/', 'closed', '', '', '{')").run()
     store.db.close()
     // Written by an older Paseo the user went back to for a while. The current one ignores it.
@@ -234,10 +243,15 @@ test('Paseo after 0.22: takes agents and workspaces from paseo.db, and each agen
     assert.deepEqual(plan.projects.map((p) => p.path), [repo])
     assert.deepEqual(
       Object.fromEntries(plan.sessions.map((s) => [s.title, s.nativeSessionId])),
-      { Renamed: CLAUDE_ID, 'Agent elsewhere': 'ses_1', 'Agent later': 'ses_2' },
+      { Renamed: CLAUDE_ID, 'Agent elsewhere': 'ses_1', 'Agent left': 'ses_3', 'Agent later': 'ses_2' },
       'A file only adds an agent the database does not have',
     )
+    assert.deepEqual(
+      plan.sessions.map((s) => [s.tier, s.transcript?.[0].text]),
+      [['A', undefined], ['A', 'Asked another agent'], ['A', undefined], ['A', undefined]],
+    )
     assert.match(reasons(plan), /1 archived workspace:/)
+    assert.match(reasons(plan), /1 workspace: Paseo no longer has their project/)
     assert.match(reasons(plan), /2 background sessions:/)
     assert.match(reasons(plan), /1 subagent session:/)
     assert.deepEqual(plan.warnings.map((w) => w.message), ['1 record could not be read'])
