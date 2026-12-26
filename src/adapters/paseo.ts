@@ -48,6 +48,7 @@ interface PaseoWorkspace {
   ownRoot: string | null
   branch: string | null
   isWorktree: boolean
+  /** Also when Paseo no longer has its project: only the sessions are the user's then. */
   archived: boolean
 }
 
@@ -392,6 +393,8 @@ class PaseoScan {
   private readonly providers: PaseoProviders
   private readonly native: NativeSessions
   private db: PaseoDatabase | null = null
+  /** The registry files that could be read, so that what is missing in them really is gone. */
+  private readonly registriesRead = new Set<string>()
   private unreadableRecords = 0
   private unreadableMessages = 0
 
@@ -504,7 +507,10 @@ class PaseoScan {
     if (!isFile(path)) return null
     if (this.escapes(this.roots.rootDir, path)) return []
     const parsed = safeReadJson(path)
-    if (parsed !== null) return asRecords(parsed, arrayKeys)
+    if (parsed !== null) {
+      this.registriesRead.add(name)
+      return asRecords(parsed, arrayKeys)
+    }
     const code = name === 'projects.json' ? 'projects-json-invalid' : 'workspaces-json-invalid'
     this.warn(code, `Could not parse ${name}`, path)
     return []
@@ -557,13 +563,17 @@ class PaseoScan {
 
   private readWorkspaces(): void {
     let archived = 0
+    let left = 0
     for (const rec of this.workspaceRecords()) {
       const id = str(rec.workspaceId)
       const cwd = id
         ? str(rec.cwd)
         : pickStr(rec, ['path', 'worktreePath', 'workspacePath', 'cwd', 'directory'])
       if (!isUsablePath(cwd)) continue
-      const project = this.projects.get(str(rec.projectId) ?? '')
+      const projectId = str(rec.projectId)
+      const project = this.projects.get(projectId ?? '')
+      const isLeftover =
+        id !== null && projectId !== null && !project && this.registriesRead.has('projects.json')
       const isWorktree = rec.kind === 'worktree'
       const isArchived = str(rec.archivedAt) !== null || project?.archived === true
       // One without a project has a folder that Paseo made for it.
@@ -575,11 +585,12 @@ class PaseoScan {
           ownRoot: isAlone ? canonicalizePath(cwd) : isUsablePath(mainRoot) ? canonicalizePath(mainRoot) : null,
           branch: str(rec.branch),
           isWorktree,
-          archived: isArchived,
+          archived: isArchived || isLeftover,
         })
       }
-      if (isArchived) {
-        archived++
+      if (isArchived || isLeftover) {
+        if (isArchived) archived++
+        else left++
         continue
       }
       // The user can have picked a folder inside the worktree.
@@ -598,6 +609,7 @@ class PaseoScan {
       }
     }
     this.skip(archived, 'archived workspace', 'Archived in Paseo, so only their sessions are migrated')
+    this.skip(left, 'workspace', 'Paseo no longer has their project, so only their sessions are migrated')
   }
 
   private readDatabaseAgents(): void {
@@ -688,17 +700,18 @@ class PaseoScan {
       nativeId = agent.lastRunId
     }
     // `null` is a harness whose records cannot be looked up here, so the ID has to do.
-    const hasRecord = nativeId !== null && this.native.has(harnessId, configDir, nativeId) !== false
+    const found = nativeId !== null && this.native.has(harnessId, configDir, nativeId)
+    const resumable = found !== false
 
     const transcript = new TranscriptBuilder()
     let messageCount = agent.messages.length
-    if (!hasRecord) addRecordMessages(agent.messages, transcript)
+    if (found !== true) addRecordMessages(agent.messages, transcript)
     const { id } = agent
     const { db } = this
     if (id && db) {
       this.attempt(() => {
         messageCount = db.countMessages(id) || messageCount
-        if (!hasRecord) this.unreadableMessages += db.readHistory(id, transcript)
+        if (found !== true) this.unreadableMessages += db.readHistory(id, transcript)
       })
     }
     const turns = transcript.turns()
@@ -710,7 +723,7 @@ class PaseoScan {
         reason: omittedReason(transcript.omitted),
       })
     }
-    if (!hasRecord && turns.length === 0) return false
+    if (!resumable && turns.length === 0) return false
 
     const cwd = canonicalizePath(agent.cwd)
     const attr = resolveGitAttribution(cwd)
@@ -736,12 +749,12 @@ class PaseoScan {
       projectRoot,
       externalWorktree: attr.isWorktree || workspace?.isWorktree === true,
       ...(branch ? { branch } : {}),
-      tier: hasRecord ? 'A' : 'C',
+      tier: resumable ? 'A' : 'C',
       ...(agent.model ? { model: agent.model } : {}),
       createdAt: agent.createdAt ?? undefined,
       updatedAt: agent.updatedAt ?? agent.createdAt ?? undefined,
       turnCount: messageCount || undefined,
-      ...(hasRecord ? {} : { transcript: turns }),
+      ...(turns.length > 0 ? { transcript: turns } : {}),
     })
     return true
   }
