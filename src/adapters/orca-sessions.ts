@@ -313,17 +313,17 @@ function findRecord(
   harnessId: string,
   config: { dir: string | null; isolated: boolean },
   native: NativeSessions,
-): { nativeId: string | null; configDir: string | null; resumable: boolean } {
+): { nativeId: string | null; configDir: string | null; resumable: boolean; seen: boolean } {
   for (const id of ids) {
     for (const configDir of new Set([config.dir, null])) {
       const found = native.has(harnessId, configDir, id)
       // What an agent unknown here keeps in Orca's own folder is out of reach for sure.
       if (found === true || (found === null && !config.isolated)) {
-        return { nativeId: id, configDir, resumable: true }
+        return { nativeId: id, configDir, resumable: true, seen: found === true }
       }
     }
   }
-  return { nativeId: ids[0] ?? null, configDir: config.dir, resumable: false }
+  return { nativeId: ids[0] ?? null, configDir: config.dir, resumable: false, seen: false }
 }
 
 type Outcome = 'done' | 'empty' | 'remote' | 'hidden' | 'unlisted' | 'withoutFolder'
@@ -350,14 +350,14 @@ function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan): Outcome 
   const cwd = canonicalizePath(rawCwd)
 
   const harnessId = normalizeHarnessId(str(chat.record.provider))
-  const { nativeId, configDir, resumable } = findRecord(
+  const { nativeId, configDir, resumable, seen } = findRecord(
     nativeIds(chat.record, harnessId),
     harnessId,
     configDirOf(chat.record, harnessId, scan),
     scan.native,
   )
   const transcript = new TranscriptBuilder()
-  if (!resumable) {
+  if (!seen) {
     for (const message of store.messagesOf(chat)) {
       if (!transcript.addOlder(message.role, message.text, message.at)) break
     }
@@ -402,7 +402,7 @@ function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan): Outcome 
     createdAt: iso(createdAt),
     updatedAt: iso(Math.max(chat.activeAt, millis(chat.record.updatedAt), createdAt)),
     turnCount: store.countOf(chat) ?? (resumable ? undefined : turns.length),
-    ...(resumable ? {} : { transcript: turns }),
+    ...(turns.length > 0 ? { transcript: turns } : {}),
   })
   return 'done'
 }
