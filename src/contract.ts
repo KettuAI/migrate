@@ -45,7 +45,10 @@ export interface MigratedSession {
   createdAt?: string
   updatedAt?: string
   turnCount?: number
-  /** Optional text turns for Tier C seed replica (never includes secrets) */
+  /**
+   * Text turns (never includes secrets): all there is of a Tier C session, and in Tier A what is
+   * left when the agent turns out to have no record of it, which is not known here for every agent.
+   */
   transcript?: MigratedTranscriptTurn[]
 }
 

@@ -43,7 +43,8 @@ function listSessionIds(harnessId: string, configDir: string): Set<string> {
 
 /**
  * Tells whether a harness still has its own record of a session. Kettu resumes a session from that
- * record, so a session without one needs a transcript. `null` means this harness is not known here.
+ * record, so a session without one needs a transcript. `null` means this harness is not known here:
+ * the session may be there, so it is offered as resumable and has its transcript with it as well.
  */
 export class NativeSessions {
   private readonly known = new Map<string, Set<string>>()
