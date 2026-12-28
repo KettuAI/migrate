@@ -14,8 +14,8 @@ This repository welcomes community pull requests alongside bug reports and adapt
 
 ### What pull requests are welcome
 
-- **Bug fixes, schema updates, and documentation improvements**: welcome directly, linked to an issue when one exists.
-- **New workbench adapters, contract changes, or new dependencies**: **open or join an issue first** and wait for maintainer confirmation before writing code.
+- **Small fixes (up to 50 changed lines) and documentation**: welcome directly, linked to an issue when one exists.
+- **Anything larger, and every new feature, UI change, architecture change, or new dependency**: **open or join an issue first** and write the code once the issue is labeled `ready`, `good first issue`, or `help wanted`. Pull requests without an approved issue do not pass the checks, and unsolicited refactors may be closed.
 
 ### Pull request workflow
 
@@ -29,8 +29,20 @@ This repository welcomes community pull requests alongside bug reports and adapt
    npm test
    ```
 4. Open a pull request targeting **`dev`** (never `main`; `main` only receives release promotions from `dev`). Use an English Conventional Commits 1.0.0 PR title (e.g. `fix: handle legacy sqlite schema`).
-5. **Sign the CLA**: first-time contributors will receive a comment linking to the [KettuAI Contributor License Agreement (CLA)](https://github.com/KettuAI/.github/blob/main/CLA.md). Reply with the exact confirmation sentence shown in the comment to sign electronically once per repository.
+5. **Sign the CLA**: every author of the pull request must sign the [KettuAI Contributor License Agreement (CLA)](https://github.com/KettuAI/.github/blob/main/CLA.md) before it can merge. Read it, then post this exact sentence as a comment on your pull request: `I have read the CLA Document and I hereby sign the CLA`. Once per repository is enough until a new version of the CLA is published.
 6. **Maintainer review**: external fork CI runs after maintainer approval, and every pull request requires approval from `@Amigoer` plus green required checks before squash merge into `dev`.
+
+### How pull requests are reviewed
+
+1. **Automatic checks**: the CLA, the target branch and title, the description, the linked issue, and CI. Runs from forks start once the maintainer allows them.
+2. **First review**: an automated review comments on the change. Fix or answer each comment; it does not decide whether the pull request merges.
+3. **Approval**: one approval from the maintainer (`@Amigoer`). Reviews by other community members are welcome and help the decision, but do not count as the approval. Workflows, dependencies, signing and updates, permissions, remote access, and licenses are always approved by the maintainer.
+
+A pull request merges when the CLA is signed, every check is green, every review conversation is resolved, and it is approved.
+
+- **At most 5 open pull requests per person** in this repository. Finish or close one before opening the next.
+- **14 days without an answer** to a review closes the pull request. You can reopen it when you are ready to go on.
+- **Becoming a reviewer**: after about 10 good merged pull requests you may be invited to help triage issues and review. People who do that reliably over time may be given the right to approve.
 
 ### Mandatory security & build invariants
 
