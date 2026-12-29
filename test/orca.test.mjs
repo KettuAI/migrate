@@ -490,3 +490,24 @@ test('Orca: brings the schedules of Bots that a 5-field cron expression can say'
     assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
   })
 })
+
+test('Orca: imports the Bots the profile lists, or every folder when the list cannot be read', () => {
+  withHome(({ home, orca, scan }) => {
+    for (const folder of ['ops', 'newer', 'old']) {
+      mkdirSync(join(home, '.orca', 'bots', folder), { recursive: true })
+      writeFileSync(join(home, '.orca', 'bots', folder, 'SOUL.md'), 'Watches.\n')
+    }
+    const names = (profile, documents) => {
+      writeIndex(orca, profile, [profile])
+      writeProfile(orca, profile, documents)
+      return scan().bots.map((bot) => bot.name)
+    }
+    const listed = { bots: [{ folder: 'ops' }], botsNewerAgents: [{ folder: 'newer' }] }
+    assert.deepEqual(names('listed', listed), ['newer', 'ops'])
+    assert.ok(skippedLabels(scan()).includes('Bot directory old'))
+    assert.deepEqual(names('empty', { bots: [] }), [])
+    const damaged = { bots: [], botsNewerAgents: '[{' }
+    const unsure = [{ botsNewerAgents: [] }, { bots: '[{' }, { bots: [{}] }, damaged]
+    unsure.forEach((documents, n) => assert.equal(names(`p${n}`, documents).length, 3))
+  })
+})

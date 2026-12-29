@@ -435,6 +435,21 @@ function toCron(raw: string): string | null {
 /** From this start on, a schedule only stands for the events beside it and never comes due. */
 const NEVER_DUE = Date.UTC(9999, 0, 1)
 
+/** The Bots the profile lists, by folder name; null when the list cannot be trusted. */
+export function readBotList(documents: OrcaDocuments | null): Map<string, Row> | null {
+  if (!documents?.values.has('bots')) return null
+  const bots = new Map<string, Row>()
+  for (const domain of ['botsNewerAgents', 'bots']) {
+    if (documents.unreadable.has(domain)) return null
+    for (const bot of ((documents.values.get(domain) ?? []) as unknown[]).map(record)) {
+      const folder = str(bot.folder)
+      if (!folder) return null
+      bots.set(basename(folder), bot)
+    }
+  }
+  return bots
+}
+
 /** The schedules of each Bot, by the name of its folder. */
 export function readBotSchedules(
   documents: OrcaDocuments,

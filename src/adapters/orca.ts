@@ -36,6 +36,7 @@ import {
   isInside,
   type OrcaCatalog,
   readActiveProfile,
+  readBotList,
   readBotSchedules,
   readCatalog,
   record,
@@ -461,6 +462,7 @@ function scanOrcaWorkspaces(
 
 function scanOrcaBots(
   botsDir: string,
+  listed: Map<string, unknown> | null,
   schedules: Map<string, MigratedBotRoutine[]>,
   bots: MigratedBot[],
   skipped: SkippedItem[],
@@ -488,6 +490,16 @@ function scanOrcaBots(
       continue
     }
     if (!isDirectory(botDir)) continue
+    if (listed && !listed.has(entry)) {
+      skipped.push({
+        source: 'orca',
+        category: 'unsupported',
+        label: `Bot directory ${entry}`,
+        reason: 'Not in the Bot list of the active Orca profile',
+        path: botDir,
+      })
+      continue
+    }
 
     const soulPath = join(botDir, 'SOUL.md')
     const rolePath = join(botDir, 'ROLE.md')
@@ -739,7 +751,7 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   const schedules = documents
     ? readBotSchedules(documents, skipped)
     : new Map<string, MigratedBotRoutine[]>()
-  scanOrcaBots(roots.botsDir, schedules, bots, skipped, warnings)
+  scanOrcaBots(roots.botsDir, readBotList(documents), schedules, bots, skipped, warnings)
   for (const [folder, routines] of schedules) {
     skipped.push({
       source: 'orca',
