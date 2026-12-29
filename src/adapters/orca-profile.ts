@@ -1,4 +1,4 @@
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   MigratedBotRoutine,
@@ -434,6 +434,19 @@ function toCron(raw: string): string | null {
 
 /** From this start on, a schedule only stands for the events beside it and never comes due. */
 const NEVER_DUE = Date.UTC(9999, 0, 1)
+
+/** The names of Bots in the active profile, by folder name. */
+export function readBotNames(documents: OrcaDocuments): Map<string, string> {
+  const names = new Map<string, string>()
+  for (const domain of ['botsNewerAgents', 'bots']) {
+    const bots = documents.values.get(domain)
+    for (const bot of Array.isArray(bots) ? bots.map(record) : []) {
+      const key = win32.basename(str(bot.folder) ?? ''), name = str(bot.name)
+      if (key && name) names.set(key, name)
+    }
+  }
+  return names
+}
 
 /** The schedules of each Bot, by the name of its folder. */
 export function readBotSchedules(
