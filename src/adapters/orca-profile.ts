@@ -131,6 +131,8 @@ function joinParts(rows: Iterable<Row>): { value: unknown; damaged: boolean } {
   for (const row of rows) {
     try {
       const path = JSON.parse(String(row.part_key)) as string[]
+      // As a key, this would swap out what the value is made of.
+      if (path.includes('__proto__')) throw new Error('unusable part key')
       const part: unknown = JSON.parse(String(row.payload))
       const last = path.pop()
       if (last === undefined) {
@@ -241,7 +243,9 @@ export function readActiveProfile(
   for (const [domain, value] of documents?.values ?? []) {
     if (domain === 'worktreeMeta') continue
     // A list put together from parts can miss elements: keep those it has, but do not trust it.
-    const gaps = Array.isArray(value) && Object.keys(value).length !== value.length
+    const keys = Object.keys(Array.isArray(value) ? value : [])
+    const gaps =
+      Array.isArray(value) && (keys.length !== value.length || keys.some((k, i) => k !== `${i}`))
     if (gaps) documents?.values.set(domain, Object.values(value as unknown[]))
     if (gaps || !Array.isArray(value)) documents?.unreadable.add(domain)
   }
@@ -446,6 +450,9 @@ const BOT_LISTS = ['botsNewerAgents', 'botsUnreadable', 'bots']
 
 type FolderName = (folder: unknown) => string
 
+/** No folder's name: empty (a drive or share root), `.`, `..`, or one with a NUL. */
+const UNUSABLE = /^\.{0,2}$|\0/
+
 /**
  * Names the Bot folder of a Windows or POSIX path, spelled as it is in `botsDir`.
  * Another letter case counts only where the file system finds the folder by it.
@@ -458,9 +465,13 @@ export function botFolderNames(botsDir: string): FolderName {
     // No folders, so there is no other spelling to find.
   }
   return (folder) => {
-    const name = win32.basename(str(folder) ?? '')
-    if (entries.includes(name) || !pathExists(join(botsDir, name))) return name
-    return entries.find((entry) => entry.toLowerCase() === name.toLowerCase()) ?? name
+    // `\\?\UNC\server\share` is the long form of a share root.
+    const path = (str(folder) ?? '').replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, '\\\\')
+    const name = win32.parse(path).base
+    if (UNUSABLE.test(name) || entries.includes(name)) return name
+    if (!pathExists(join(botsDir, name))) return name
+    const fold = (text: string): string => text.normalize('NFC').toLowerCase()
+    return entries.find((entry) => fold(entry) === fold(name)) ?? name
   }
 }
 
@@ -475,7 +486,7 @@ export function readBotList(
   if (!lists.every((list) => Array.isArray(list))) return null
   const rows = lists.flat().map(record)
   const bots = new Map<string, Row>(rows.map((bot) => [folderName(bot.folder), bot]))
-  return [...bots.keys()].some((name) => /^\.{0,2}$|\0/.test(name)) ? null : bots
+  return [...bots.keys()].some((name) => UNUSABLE.test(name)) ? null : bots
 }
 
 /** The schedules of each Bot, by the name of its folder. */
@@ -489,8 +500,7 @@ export function readBotSchedules(
     const bots = documents.values.get(domain)
     for (const bot of Array.isArray(bots) ? bots.map(record) : []) {
       const id = str(bot.id)
-      const folder = str(bot.folder)
-      if (id && folder) folders.set(id, folderName(folder))
+      if (id) folders.set(id, folderName(bot.folder))
     }
   }
   const schedules = new Map<string, MigratedBotRoutine[]>()
@@ -503,7 +513,8 @@ export function readBotSchedules(
       ofProjects++
       continue
     }
-    const folder = folders.get(botId)
+    const named = folders.get(botId)
+    const folder = named === undefined || UNUSABLE.test(named) ? undefined : named
     const name = str(automation.name) ?? 'Schedule'
     const prompt = str(automation.prompt)
     const skip = (reason: string): void => {
@@ -524,7 +535,9 @@ export function readBotSchedules(
       continue
     }
     if (!folder) {
-      skip('Its Bot is no longer in Orca')
+      skip(
+        named === undefined ? 'Its Bot is no longer in Orca' : 'Its Bot has no usable folder name',
+      )
       continue
     }
     const hasEvents = Array.isArray(automation.on) && automation.on.length > 0

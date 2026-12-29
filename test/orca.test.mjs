@@ -2,7 +2,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { scanSources } from '../dist/lib.mjs'
@@ -516,18 +515,41 @@ test('Orca: imports the Bots the profile lists, or every folder when the list ca
     const old = join(home, '.orca/bots/old')
     assert.deepEqual(notes, [['unsupported', 'Bot directory old', old]])
     assert.equal(skipped[0].reason, 'Not in the Bot list of the active Orca profile')
-    // Another letter case names the folder only where the file system finds it by that name.
-    const anyCase = existsSync(join(home, '.orca/bots/OPS'))
+    // Another letter case counts only where the file system finds the folder by it. Making a
+    // folder that is there already returns nothing, so this says whether it ignores case.
+    const anyCase = mkdirSync(join(home, 'CODE'), { recursive: true }) === undefined
     assert.deepEqual(names('cased', listed('Ops')), anyCase ? ['newer', 'ops'] : ['newer'])
-    // Lists put together from parts, with no first element.
-    const gap = { legacyRevision: 4, value: [['', []], ['1', { folder: 'ops' }]] }
+    assert.equal(scan().bots.at(-1).routines.length, anyCase ? 1 : 0)
+    // Damaged lists from parts: a missing element, one hidden by another key, a new prototype.
+    const parts = (...value) => ({ legacyRevision: 4, value })
+    const gap = [['', []], ['1', { folder: 'ops' }]]
+    const damage = {
+      botsUnreadable: parts(...gap, ['x', {}]),
+      automations: parts(...gap),
+      bots: parts(['', []], ['__proto__', {}]),
+    }
     const empty = { bots: [], botsUnreadable: [], automations: [] }
-    assert.equal(names('gaps', empty, { botsUnreadable: gap, automations: gap }).length, 3)
-    assert.deepEqual(names('kept', { bots: [], botsUnreadable: [{ folder: 'old' }] }), ['old'])
+    assert.equal(names('damage', empty, damage).length, 3)
+    const unc = { bots: [], botsUnreadable: [{ folder: '\\\\?\\UNC\\srv\\share\\old' }] }
+    assert.deepEqual(names('kept', unc), ['old'])
     assert.deepEqual(names('empty', { bots: [] }), [])
     const damaged = { bots: [], botsNewerAgents: '[{' }
-    const rootless = ['..', 'C:\\', '\\', 'a\0b'].map((folder) => ({ bots: [{ folder }] }))
+    const shares = ['\\\\srv\\share', '\\\\srv\\share\\', '\\\\?\\UNC\\srv\\share']
+    const odd = ['..', 'C:\\', '\\', 'a\0b', 7, ...shares]
+    const rootless = odd.map((folder) => ({ bots: [{ folder }] }))
     const unsure = [{ botsNewerAgents: [] }, { bots: {} }, { bots: null }, ...rootless, damaged]
     unsure.forEach((documents, n) => assert.equal(names(`p${n}`, documents).length, 3))
+    const rrule = '0 9 * * *'
+    const automations = [{ bot: { botId: 'r' }, rrule }]
+    const lost = { bots: [{ id: 'r', folder: 'C:\\' }], automations }
+    assert.equal(names('lost', lost).length, 3)
+    assert.equal(scan().skipped[0].reason, 'Its Bot has no usable folder name')
+    // macOS finds a folder by either Unicode form of its name.
+    const accented = join(home, '.orca/bots', 'caf\u00e9')
+    mkdirSync(accented.normalize('NFD'))
+    writeFileSync(join(accented.normalize('NFD'), 'SOUL.md'), 'Watches.\n')
+    const anyForm = mkdirSync(accented, { recursive: true }) === undefined
+    const form = { bots: [{ folder: 'caf\u00e9' }] }
+    assert.equal(names('form', form).length, anyForm ? 1 : 0)
   })
 })
