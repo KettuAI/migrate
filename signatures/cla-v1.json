@@ -21,6 +21,19 @@
       "created_at": "2026-12-29T08:21:52.985Z",
       "commentId": 8179313170,
       "commentUrl": "https://github.com/KettuAI/migrate/pull/28#issuecomment-8179313170"
+    },
+    {
+      "name": "chiamsun",
+      "id": 77107215,
+      "repository": "KettuAI/migrate",
+      "pullRequestNo": 32,
+      "prHeadSha": "b545c40e50d310c50b85d2dca4fac191e19c2c25",
+      "claVersion": "1.1",
+      "claCommitSha": "e51d3510aecb945fd29e456481221956ea204487",
+      "claDocumentSha": "e45f6b73deb7070b6e14f18135a88ef92bc91b7a",
+      "created_at": "2026-12-29T15:41:07.488Z",
+      "commentId": 8190865710,
+      "commentUrl": "https://github.com/KettuAI/migrate/pull/32#issuecomment-8190865710"
     }
   ]
 }
