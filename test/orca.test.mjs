@@ -262,6 +262,19 @@ test('Orca: parts that an older version outdated, and a damaged document, do not
   })
 })
 
+test('Orca: says how many skills of each Bot had only their names migrated', () => {
+  withHome(({ home, scan }) => {
+    const skills = join(home, '.orca', 'bots', 'ops', '.agents', 'skills')
+    for (const name of ['deploy', 'triage']) mkdirSync(join(skills, name), { recursive: true })
+    mkdirSync(join(home, '.orca', 'bots', 'plain'))
+    writeFileSync(join(home, '.orca', 'bots', 'plain', 'SOUL.md'), 'No skills.\n')
+    const plan = scan()
+    assert.deepEqual(plan.bots[0].skillRefs, ['deploy', 'triage'])
+    const notes = plan.skipped.map((item) => [item.label, item.path])
+    assert.deepEqual(notes, [['ops: 2 skills', skills]])
+  })
+})
+
 test('Orca: a profile from before its database is read from orca-data.json', () => {
   withHome(({ orca, repo, scan }) => {
     mkdirSync(join(orca, 'profiles', 'local-default'), { recursive: true })
