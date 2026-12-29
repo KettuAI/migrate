@@ -33,6 +33,7 @@ import { detectSecretInText, isCredentialPath, isSafeSubpath } from '../security
 import { counted, NO_HISTORY, omittedReason, TranscriptBuilder, usableTitle } from '../transcript.js'
 import {
   addProjectPath,
+  botFolderNames,
   isInside,
   type OrcaCatalog,
   readActiveProfile,
@@ -748,10 +749,12 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   })
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap, catalog)
+  const folderName = botFolderNames(roots.botsDir, opts.platform)
   const schedules = documents
-    ? readBotSchedules(documents, skipped)
+    ? readBotSchedules(documents, folderName, skipped)
     : new Map<string, MigratedBotRoutine[]>()
-  scanOrcaBots(roots.botsDir, readBotList(documents), schedules, bots, skipped, warnings)
+  const listed = readBotList(documents, folderName)
+  scanOrcaBots(roots.botsDir, listed, schedules, bots, skipped, warnings)
   for (const [folder, routines] of schedules) {
     skipped.push({
       source: 'orca',

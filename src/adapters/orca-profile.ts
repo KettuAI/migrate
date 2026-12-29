@@ -1,4 +1,5 @@
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { readdirSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   MigratedBotRoutine,
@@ -53,6 +54,7 @@ const DOCUMENTS = [
   'folderWorkspaces',
   'worktreeMeta',
   'botsNewerAgents',
+  'botsUnreadable',
   'bots',
   'automations',
 ]
@@ -435,29 +437,56 @@ function toCron(raw: string): string | null {
 /** From this start on, a schedule only stands for the events beside it and never comes due. */
 const NEVER_DUE = Date.UTC(9999, 0, 1)
 
+/** Orca keeps a Bot it cannot read itself in `botsUnreadable`; that one is not deleted. */
+const BOT_LISTS = ['botsNewerAgents', 'botsUnreadable', 'bots']
+
+type FolderName = (folder: unknown) => string
+
+/**
+ * Names the Bot folder of a Windows or POSIX path, spelled as it is in `botsDir`.
+ * macOS and Windows find a folder in any letter case; Linux does not.
+ */
+export function botFolderNames(botsDir: string, platform: NodeJS.Platform): FolderName {
+  let entries: string[] = []
+  try {
+    entries = readdirSync(botsDir)
+  } catch {
+    // No folders, so there is no other spelling to find.
+  }
+  return (folder) => {
+    const name = win32.basename(str(folder) ?? '')
+    if (platform === 'linux' || entries.includes(name)) return name
+    return entries.find((entry) => entry.toLowerCase() === name.toLowerCase()) ?? name
+  }
+}
+
 /** The Bots the profile lists, by folder name; null when the list cannot be trusted. */
-export function readBotList(documents: OrcaDocuments | null): Map<string, Row> | null {
-  const keys = ['botsNewerAgents', 'bots']
-  if (!documents?.values.has('bots') || keys.some((k) => documents.unreadable.has(k))) return null
-  const lists = keys.map((key) => documents.values.get(key) ?? [])
+export function readBotList(
+  documents: OrcaDocuments | null,
+  folderName: FolderName,
+): Map<string, Row> | null {
+  if (!documents?.values.has('bots')) return null
+  if (BOT_LISTS.some((key) => documents.unreadable.has(key))) return null
+  const lists = BOT_LISTS.map((k) => (documents.values.has(k) ? documents.values.get(k) : []))
   if (!lists.every((list) => Array.isArray(list))) return null
   const rows = lists.flat().map(record)
-  const bots = new Map<string, Row>(rows.map((bot) => [basename(str(bot.folder) ?? ''), bot]))
+  const bots = new Map<string, Row>(rows.map((bot) => [folderName(bot.folder), bot]))
   return ['', '.', '..'].some((name) => bots.has(name)) ? null : bots
 }
 
 /** The schedules of each Bot, by the name of its folder. */
 export function readBotSchedules(
   documents: OrcaDocuments,
+  folderName: FolderName,
   skipped: SkippedItem[],
 ): Map<string, MigratedBotRoutine[]> {
   const folders = new Map<string, string>()
-  for (const domain of ['botsNewerAgents', 'bots']) {
+  for (const domain of BOT_LISTS) {
     const bots = documents.values.get(domain)
     for (const bot of Array.isArray(bots) ? bots.map(record) : []) {
       const id = str(bot.id)
       const folder = str(bot.folder)
-      if (id && folder) folders.set(id, basename(folder))
+      if (id && folder) folders.set(id, folderName(folder))
     }
   }
   const schedules = new Map<string, MigratedBotRoutine[]>()
