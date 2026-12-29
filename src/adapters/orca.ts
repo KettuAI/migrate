@@ -591,7 +591,7 @@ function scanOrcaBots(
         source: 'orca',
         category: 'unsupported',
         label: `${entry}: ${counted(skillRefs.length, 'skill')}`,
-        reason: 'Only the names are migrated; copy the files from this folder',
+        reason: 'Only skill names are migrated; copy the files from .agents/skills in its folder',
         path: skillsDir,
       })
     }
