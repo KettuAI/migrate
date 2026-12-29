@@ -263,6 +263,30 @@ test('Orca: parts that an older version outdated, and a damaged document, do not
   })
 })
 
+test('Orca: notes settings scripts in skipped and drops orca.yaml when local-only', () => {
+  withHome(({ home, orca, repo, scan }) => {
+    const other = makeRepo(join(home, 'code', 'other'))
+    writeFileSync(join(repo, 'orca.yaml'), 'setup:\n  - npm ci\n')
+    writeFileSync(join(repo, '.worktreeinclude'), '.env.example\n')
+    writeFileSync(join(other, 'orca.yaml'), 'setup:\n  - pnpm i\n')
+    writeProfile(orca, 'local-default', {
+      repos: [
+        { id: 'r1', path: repo, displayName: 'App', hookSettings: { commandSourcePolicy: 'local-only', scripts: { setup: 'make bootstrap' } } },
+        { id: 'r2', path: other, displayName: 'Other', hookSettings: { scripts: { archive: 'rm -rf dist' } } },
+      ],
+    })
+    const plan = scan()
+    assert.deepEqual(
+      plan.repoInitScripts.map((s) => [s.projectPath, s.filename]),
+      [
+        [repo, '.worktreeinclude'],
+        [other, 'orca.yaml'],
+      ],
+    )
+    assert.deepEqual(skippedLabels(plan), ['Project App scripts', 'Project Other scripts'])
+  })
+})
+
 test('Orca: a profile from before its database is read from orca-data.json', () => {
   withHome(({ orca, repo, scan }) => {
     mkdirSync(join(orca, 'profiles', 'local-default'), { recursive: true })
