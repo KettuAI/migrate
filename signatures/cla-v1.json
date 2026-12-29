@@ -8,6 +8,19 @@
       "created_at": "2026-12-24T07:28:38.953Z",
       "commentId": 8025003068,
       "commentUrl": "https://github.com/KettuAI/migrate/pull/2#issuecomment-8025003068"
+    },
+    {
+      "name": "tianlrz",
+      "id": 119956735,
+      "repository": "KettuAI/migrate",
+      "pullRequestNo": 28,
+      "prHeadSha": "7b6dc21a54832af601542a999f156f4061005412",
+      "claVersion": "1.1",
+      "claCommitSha": "e51d3510aecb945fd29e456481221956ea204487",
+      "claDocumentSha": "e45f6b73deb7070b6e14f18135a88ef92bc91b7a",
+      "created_at": "2026-12-29T08:21:52.985Z",
+      "commentId": 8179313170,
+      "commentUrl": "https://github.com/KettuAI/migrate/pull/28#issuecomment-8179313170"
     }
   ]
 }
