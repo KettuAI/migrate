@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { scanSources } from '../dist/lib.mjs'
 
@@ -69,10 +70,11 @@ function writeProfile(orca, id, documents, parts = {}) {
       domain,
       legacyRevision,
     )
-    Object.entries(value).forEach(([key, part], ordinal) =>
+    const entries = Array.isArray(value) ? value : Object.entries(value)
+    entries.forEach(([key, part], ordinal) =>
       db
         .prepare("INSERT INTO profile_state_document_parts VALUES (?, ?, ?, ?, 'h')")
-        .run(domain, JSON.stringify([key]), ordinal, JSON.stringify(part)),
+        .run(domain, JSON.stringify(key ? [key] : []), ordinal, JSON.stringify(part)),
     )
   }
   db.close()
@@ -497,30 +499,34 @@ test('Orca: imports the Bots the profile lists, or every folder when the list ca
       mkdirSync(join(home, '.orca', 'bots', folder), { recursive: true })
       writeFileSync(join(home, '.orca', 'bots', folder, 'SOUL.md'), 'Watches.\n')
     }
-    const names = (profile, documents, overrides) => {
+    const names = (profile, documents, parts) => {
       writeIndex(orca, profile, [profile])
-      writeProfile(orca, profile, documents)
-      return scan(overrides).bots.map((bot) => bot.name)
+      writeProfile(orca, profile, documents, parts)
+      return scan().bots.map((bot) => bot.name)
     }
-    // A Windows path, in another letter case than the folder.
-    const listed = {
-      bots: [{ id: 'b', folder: 'C:\\bots\\Ops' }],
+    const listed = (ops) => ({
+      bots: [{ id: 'b', folder: `C:\\bots\\${ops}` }],
       botsNewerAgents: [{ folder: join(home, 'newer') }],
       automations: [{ bot: { botId: 'b' }, rrule: '0 9 * * *' }],
-    }
-    assert.deepEqual(names('listed', listed), ['newer', 'ops'])
+    })
+    assert.deepEqual(names('listed', listed('ops')), ['newer', 'ops'])
     const { bots, skipped } = scan()
     assert.equal(bots[1].routines.length, 1)
     const notes = skipped.map((item) => [item.category, item.label, item.path])
     const old = join(home, '.orca/bots/old')
     assert.deepEqual(notes, [['unsupported', 'Bot directory old', old]])
     assert.equal(skipped[0].reason, 'Not in the Bot list of the active Orca profile')
-    const linux = { platform: 'linux', env: { XDG_CONFIG_HOME: dirname(orca) } }
-    assert.deepEqual(names('exact', listed, linux), ['newer'])
+    // Another letter case names the folder only where the file system finds it by that name.
+    const anyCase = existsSync(join(home, '.orca/bots/OPS'))
+    assert.deepEqual(names('cased', listed('Ops')), anyCase ? ['newer', 'ops'] : ['newer'])
+    // Lists put together from parts, with no first element.
+    const gap = { legacyRevision: 4, value: [['', []], ['1', { folder: 'ops' }]] }
+    const empty = { bots: [], botsUnreadable: [], automations: [] }
+    assert.equal(names('gaps', empty, { botsUnreadable: gap, automations: gap }).length, 3)
     assert.deepEqual(names('kept', { bots: [], botsUnreadable: [{ folder: 'old' }] }), ['old'])
     assert.deepEqual(names('empty', { bots: [] }), [])
     const damaged = { bots: [], botsNewerAgents: '[{' }
-    const rootless = ['..', 'C:\\', '\\'].map((folder) => ({ bots: [{ folder }] }))
+    const rootless = ['..', 'C:\\', '\\', 'a\0b'].map((folder) => ({ bots: [{ folder }] }))
     const unsure = [{ botsNewerAgents: [] }, { bots: {} }, { bots: null }, ...rootless, damaged]
     unsure.forEach((documents, n) => assert.equal(names(`p${n}`, documents).length, 3))
   })

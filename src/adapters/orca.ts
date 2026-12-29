@@ -749,7 +749,7 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   })
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap, catalog)
-  const folderName = botFolderNames(roots.botsDir, opts.platform)
+  const folderName = botFolderNames(roots.botsDir)
   const schedules = documents
     ? readBotSchedules(documents, folderName, skipped)
     : new Map<string, MigratedBotRoutine[]>()

@@ -239,7 +239,11 @@ export function readActiveProfile(
     }
   }
   for (const [domain, value] of documents?.values ?? []) {
-    if (domain !== 'worktreeMeta' && !Array.isArray(value)) documents?.unreadable.add(domain)
+    if (domain === 'worktreeMeta') continue
+    // A list put together from parts can miss elements: keep those it has, but do not trust it.
+    const gaps = Array.isArray(value) && Object.keys(value).length !== value.length
+    if (gaps) documents?.values.set(domain, Object.values(value as unknown[]))
+    if (gaps || !Array.isArray(value)) documents?.unreadable.add(domain)
   }
   if (!documents) {
     warnings.push({
@@ -444,9 +448,9 @@ type FolderName = (folder: unknown) => string
 
 /**
  * Names the Bot folder of a Windows or POSIX path, spelled as it is in `botsDir`.
- * macOS and Windows find a folder in any letter case; Linux does not.
+ * Another letter case counts only where the file system finds the folder by it.
  */
-export function botFolderNames(botsDir: string, platform: NodeJS.Platform): FolderName {
+export function botFolderNames(botsDir: string): FolderName {
   let entries: string[] = []
   try {
     entries = readdirSync(botsDir)
@@ -455,7 +459,7 @@ export function botFolderNames(botsDir: string, platform: NodeJS.Platform): Fold
   }
   return (folder) => {
     const name = win32.basename(str(folder) ?? '')
-    if (platform === 'linux' || entries.includes(name)) return name
+    if (entries.includes(name) || !pathExists(join(botsDir, name))) return name
     return entries.find((entry) => entry.toLowerCase() === name.toLowerCase()) ?? name
   }
 }
@@ -471,7 +475,7 @@ export function readBotList(
   if (!lists.every((list) => Array.isArray(list))) return null
   const rows = lists.flat().map(record)
   const bots = new Map<string, Row>(rows.map((bot) => [folderName(bot.folder), bot]))
-  return ['', '.', '..'].some((name) => bots.has(name)) ? null : bots
+  return [...bots.keys()].some((name) => /^\.{0,2}$|\0/.test(name)) ? null : bots
 }
 
 /** The schedules of each Bot, by the name of its folder. */
