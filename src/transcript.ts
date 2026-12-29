@@ -44,11 +44,10 @@ export function usableTitle(raw: string | null | undefined): string | null {
 export class TranscriptBuilder {
   /** Messages left out because they look like they hold a secret. */
   omitted = 0
-  /** Counts of messages shortened to `MAX_TURN_CHARS` and whether older turns were dropped. */
-  clipped = 0
-  truncated = false
   private readonly newestFirst: MigratedTranscriptTurn[] = []
   private chars = 0
+
+  constructor(private readonly losses = { truncated: 0, clipped: 0 }) {}
 
   /** Adds an older turn; false once the transcript is full. */
   addOlder(role: MigratedTranscriptTurn['role'], raw: string, timestamp?: string): boolean {
@@ -64,10 +63,10 @@ export class TranscriptBuilder {
       this.newestFirst.length >= MAX_TRANSCRIPT_TURNS ||
       this.chars + clipped.length > MAX_TRANSCRIPT_CHARS
     ) {
-      this.truncated = true
+      this.losses.truncated++
       return false
     }
-    if (over) this.clipped++
+    if (over) this.losses.clipped++
     this.chars += clipped.length
     this.newestFirst.push({ role, text: clipped, ...(timestamp ? { timestamp } : {}) })
     return true

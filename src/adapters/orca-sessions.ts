@@ -50,6 +50,7 @@ export interface OrcaSessionScan {
   warnings: MigrationWarning[]
   /** Reads a database of an earlier layout; false when it is none of those either. */
   readEarlier: (db: DatabaseSync) => boolean
+  losses: { truncated: number; clipped: number; images: number }
 }
 
 interface Chat {
@@ -58,13 +59,14 @@ interface Chat {
   epoch: string | null
   record: Row
   activeAt: number
+  transcriptFull?: boolean
 }
 
 interface ChatMessage {
   role: 'user' | 'assistant'
   text: string
   at?: string
-  images?: number
+  images: number
 }
 
 interface ChatStore {
@@ -96,7 +98,7 @@ function messageOf(body: Row): { role: 'user' | 'assistant'; texts: string[]; im
   const texts = blocks.flatMap((block) =>
     block.type === 'text' && typeof block.text === 'string' ? [block.text] : [],
   )
-  return { role: body.role, texts, images: blocks.filter((b) => b.type === 'image-ref').length }
+  return { role: body.role, texts, images: blocks.filter((block) => block.type === 'image-ref').length }
 }
 
 /** Chats the user deleted stay in the database until Orca clears them out. */
@@ -158,7 +160,7 @@ function openDomain(db: DatabaseSync, tables: Set<string>, older: ChatStore | nu
         const message = messageOf(record(payload.body))
         if (!message) continue
         let text = message.texts.join('\n\n')
-        if (tail && message.role === 'assistant' && message.texts.length === 1) {
+        if (!chat.transcriptFull && tail && message.role === 'assistant' && message.texts.length === 1) {
           const after = Number(payload.revision ?? 0)
           const parts = tail.all(chat.id, chat.epoch, String(row.item_id), after) as Row[]
           text += parts.map((part) => String(part.text)).join('')
@@ -329,9 +331,9 @@ function findRecord(
   return { nativeId: ids[0] ?? null, configDir: config.dir, resumable: false, seen: false }
 }
 
-type Outcome = 'done' | 'empty' | 'remote' | 'hidden' | 'unlisted' | 'withoutFolder' | 'truncated' | 'clipped' | 'images'
+type Outcome = 'done' | 'empty' | 'remote' | 'hidden' | 'unlisted' | 'withoutFolder'
 
-function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan, note: (k: Outcome, n?: number) => void): Outcome {
+function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan): Outcome {
   const { catalog, projectMap } = scan
   const location = record(chat.record.location)
   const isRemote = (str(location.executionHostId) ?? 'local') !== 'local'
@@ -359,14 +361,13 @@ function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan, note: (k:
     configDirOf(chat.record, harnessId, scan),
     scan.native,
   )
-  const transcript = new TranscriptBuilder()
+  const transcript = new TranscriptBuilder(scan.losses)
   if (!seen) {
     for (const message of store.messagesOf(chat)) {
-      if (!transcript.addOlder(message.role, message.text, message.at)) break
-      note('images', message.images)
+      scan.losses.images += message.images
+      if (chat.transcriptFull) continue
+      if (!transcript.addOlder(message.role, message.text, message.at)) chat.transcriptFull = true
     }
-    if (transcript.truncated) note('truncated')
-    note('clipped', transcript.clipped)
   }
   if (transcript.omitted > 0) {
     scan.skipped.push({
@@ -419,9 +420,6 @@ const LEFT_OUT: ReadonlyArray<[Outcome, string, string]> = [
   ['unlisted', 'chat', 'Their projects are not in the active Orca profile'],
   ['withoutFolder', 'chat', 'Orca no longer knows their folder'],
   ['empty', 'empty session', NO_HISTORY],
-  ['truncated', 'session', 'Only their latest messages were kept'],
-  ['clipped', 'long message', 'Cut to fit the message length limit'],
-  ['images', 'image', 'Attached images are not migrated'],
 ]
 
 /** Reads the chats, which all profiles of Orca keep in one database. */
@@ -461,12 +459,12 @@ export function scanOrcaSessions(scan: OrcaSessionScan): void {
     if (!store) return
 
     const outcomes = new Map<Outcome, number>()
-    const note = (k: Outcome, n = 1): void => { if (n > 0) outcomes.set(k, (outcomes.get(k) ?? 0) + n) }
     let unreadable = 0
     for (const chat of store.chats()) {
       try {
         if (!str(chat.record.provider)) throw new Error('Not a chat record')
-        note(readChat(chat, store, scan, note))
+        const outcome = readChat(chat, store, scan)
+        outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1)
       } catch {
         unreadable++
       }

@@ -258,6 +258,7 @@ function readEarlierSessions(
   projectMap: Map<string, MigratedProject>,
   sessions: MigratedSession[],
   skipped: SkippedItem[],
+  losses: { truncated: number; clipped: number },
 ): boolean {
   const recordColumns = listColumns(db, 'agent_session_records')
   const recordFields = [
@@ -338,7 +339,7 @@ function readEarlierSessions(
     const found = nativeSessionId ? native.has(harnessId, canonicalConfigDir, nativeSessionId) : false
     const resumable = found === true || (found === null && !isolated)
 
-    const transcript = new TranscriptBuilder()
+    const transcript = new TranscriptBuilder(losses)
     if (found !== true && newestFirst) {
       for (const item of newestFirst.iterate(recId) as Iterable<Row>) {
         const message = readEarlierMessage(item)
@@ -723,7 +724,9 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   }
 
   const native = new NativeSessions(opts.homeDir)
+  const losses = { truncated: 0, clipped: 0, images: 0 }
   scanOrcaSessions({
+    losses,
     appDataDir: roots.appDataDir,
     homeDir: opts.homeDir,
     native,
@@ -733,8 +736,14 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
     skipped,
     warnings,
     readEarlier: (db) =>
-      readEarlierSessions(db, opts.homeDir, native, roots.appDataDir, projectMap, sessions, skipped),
+      readEarlierSessions(db, opts.homeDir, native, roots.appDataDir, projectMap, sessions, skipped, losses),
   })
+  const report = (n: number, thing: string, reason: string) => {
+    if (n) skipped.push({ source: 'orca', category: 'unsupported', label: counted(n, thing), reason })
+  }
+  report(losses.truncated, 'session', 'Only their latest messages were kept')
+  report(losses.clipped, 'long message', 'Cut to fit the message length limit')
+  report(losses.images, 'image', 'Attached images are not migrated')
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap, catalog)
   const schedules = documents
