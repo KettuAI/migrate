@@ -532,7 +532,7 @@ function scanOrcaBots(
 
     for (const sub of ['memory', 'memory/journal']) {
       const memoryDir = join(botDir, sub)
-      if (!isDirectory(memoryDir) || !isSafeSubpath(botDir, memoryDir)) continue
+      if (!isDirectory(memoryDir) || !isSafeSubpath(botDir, memoryDir)) break
       try {
         for (const mf of readdirSync(memoryDir).sort()) {
           if (!mf.endsWith('.md')) continue

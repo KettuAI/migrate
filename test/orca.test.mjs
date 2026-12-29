@@ -286,12 +286,12 @@ test('Orca: brings memory/journal/ files, with the same checks as other memories
     // Links out of the Bot folder; Windows makes a junction without extra rights.
     symlinkSync(home, join(memory, 'journal', '2026-04.md'), 'junction')
     const plan = scan()
-    const files = plan.bots[0].memories.map((m) => m.filename)
-    const names = ['Journal-2026-01.md', 'journal/2026-01.md', 'journal/journal-2026-01.md']
-    assert.deepEqual(files, names.map((name) => `memory/${name}`))
-    assert.ok(skippedLabels(plan).includes('ops/memory/journal/2026-02.md'))
-    assert.ok(skippedLabels(plan).includes('ops/memory/journal/2026-04.md'))
+    const md = plan.bots[0].memories.map((m) => m.filename.slice('memory/'.length))
+    assert.deepEqual(md, ['Journal-2026-01.md', 'journal/2026-01.md', 'journal/journal-2026-01.md'])
+    const notes = plan.skipped.map((s) => `${s.category} ${s.label.split('/').pop()}`)
+    assert.deepEqual(notes, ['secret-memory 2026-02.md', 'symlink-escape 2026-04.md'])
     assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
+    plan.bots[0].memories[0].filename = 'Journal-2026-01.md' // a plan need not say memory/
     exportStandardBundle(plan, join(home, 'out'))
     const read = (name) => readFileSync(join(home, 'out/bots/ops/memory', name), 'utf8')
     assert.equal(read('Journal-2026-01.md'), 'Topic.\n')

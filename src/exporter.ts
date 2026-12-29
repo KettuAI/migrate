@@ -58,7 +58,8 @@ export function exportStandardBundle(plan: MigrationPlanV1, outDirInput: string)
       }
 
       // Kettu's offline importer reads only files directly in memory/, so journals go there too.
-      const taken = new Set(bot.memories.map((mem) => mem.filename.toLowerCase()))
+      const flat = bot.memories.filter((mem) => !mem.filename.startsWith('memory/journal/'))
+      const taken = new Set(flat.map((mem) => basename(mem.filename).toLowerCase()))
       for (const mem of bot.memories) {
         if (mem.filename === 'MEMORY.md') {
           writeFileSync(join(botDir, 'MEMORY.md'), mem.content, 'utf8')
@@ -68,8 +69,8 @@ export function exportStandardBundle(plan: MigrationPlanV1, outDirInput: string)
           let safeName = basename(mem.filename)
           if (mem.filename.startsWith('memory/journal/')) {
             do safeName = `journal-${safeName}`
-            while (taken.has(`memory/${safeName}`.toLowerCase()))
-            taken.add(`memory/${safeName}`.toLowerCase())
+            while (taken.has(safeName.toLowerCase()))
+            taken.add(safeName.toLowerCase())
           }
           writeFileSync(join(memDir, safeName), mem.content, 'utf8')
         }
