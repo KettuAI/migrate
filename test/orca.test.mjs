@@ -385,7 +385,11 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
         providerHandleChain: [{ linkId: 'l', handle: { transport: 'acp', agent: 'kiro', nativeId: 'k1' } }],
       }),
     )
+    const blocks = [{ type: 'text', text: 'Older' }, { type: 'image-ref', id: 'i1' }]
+    item('s9', { kind: 'message', role: 'user', blocks })
+    item('s9', message('user', 'Just outside the limit'))
     item('s9', message('user', 'Asked another agent'))
+    for (let i = 1; i < 200; i++) item('s9', message('assistant', `msg ${i}`))
 
     const plan = scan()
     db.close()
@@ -419,6 +423,7 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
     }
     assert.deepEqual(plan.warnings.map((w) => w.code), ['orca-session-damaged'])
     assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
+    assert.deepEqual(skippedLabels(plan).slice(-2), ['1 session', '1 image'])
   })
 })
 

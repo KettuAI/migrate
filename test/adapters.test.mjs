@@ -110,7 +110,7 @@ test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, workt
       .run('orca-s2', 'user', 'Check why release job timed out.', '2026-12-20T12:01:00Z')
     journalDb
       .prepare('INSERT INTO journal_items (session_id, role, text, created_at) VALUES (?, ?, ?, ?)')
-      .run('orca-s2', 'assistant', 'Found slow upload step; switched to parallel artifact upload.', '2026-12-20T12:05:00Z')
+      .run('orca-s2', 'assistant', 'a'.repeat(7998) + '😀more', '2026-12-20T12:05:00Z')
     journalDb
       .prepare('INSERT INTO journal_items (session_id, role, text, created_at) VALUES (?, ?, ?, ?)')
       .run('orca-s2', 'user', `Here is my token ${['ghp', '1234567890abcdefghij1234567890'].join('_')}`, '2026-12-20T12:06:00Z')
@@ -163,6 +163,8 @@ test('Orca adapter scans profile-state.db, agent-session-journal.db, bots, workt
     assert.ok(tierC)
     assert.equal(tierC.tier, 'C')
     assert.equal(tierC.transcript?.length, 2, 'Secret-bearing turn must be omitted')
+    assert.equal(tierC.transcript.at(-1).text, 'a'.repeat(7998) + '…')
+    assert.ok(plan.skipped.some((s) => s.label === '1 long message'))
 
     assert.equal(plan.bots.length, 1)
     const bot = plan.bots[0]
