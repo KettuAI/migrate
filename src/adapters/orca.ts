@@ -648,9 +648,11 @@ function scanOrcaBots(
 function scanOrcaRepoScripts(
   projectMap: Map<string, MigratedProject>,
   repoInitScripts: MigratedRepoInitScript[],
+  catalog: OrcaCatalog | null,
 ): void {
   for (const project of projectMap.values()) {
     for (const filename of ['orca.yaml', '.worktreeinclude']) {
+      if (filename === 'orca.yaml' && catalog?.localOnlyHooks.has(project.path)) continue
       const filePath = join(project.path, filename)
       if (!isFile(filePath)) continue
       const content = safeReadText(filePath, 64 * 1024)
@@ -749,7 +751,7 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
       reason: 'The folder of their Bot no longer exists',
     })
   }
-  scanOrcaRepoScripts(projectMap, repoInitScripts)
+  scanOrcaRepoScripts(projectMap, repoInitScripts, catalog)
 
   return {
     detected,
