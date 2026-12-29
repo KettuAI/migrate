@@ -400,7 +400,7 @@ function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan): Outcome 
     tier: resumable ? 'A' : 'C',
     ...(model ? { model } : {}),
     createdAt: iso(createdAt),
-    updatedAt: iso(Math.max(chat.activeAt, millis(chat.record.updatedAt), createdAt)),
+    updatedAt: iso(chat.activeAt) ?? iso(chat.record.updatedAt) ?? iso(createdAt),
     turnCount: store.countOf(chat) ?? (resumable ? undefined : turns.length),
     ...(turns.length > 0 ? { transcript: turns } : {}),
   })
