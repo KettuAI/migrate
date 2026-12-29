@@ -44,6 +44,9 @@ export function usableTitle(raw: string | null | undefined): string | null {
 export class TranscriptBuilder {
   /** Messages left out because they look like they hold a secret. */
   omitted = 0
+  /** Counts of messages shortened to `MAX_TURN_CHARS` and whether older turns were dropped. */
+  clipped = 0
+  truncated = false
   private readonly newestFirst: MigratedTranscriptTurn[] = []
   private chars = 0
 
@@ -55,13 +58,16 @@ export class TranscriptBuilder {
       this.omitted++
       return true
     }
-    const clipped = text.slice(0, MAX_TURN_CHARS)
+    const over = text.length > MAX_TURN_CHARS
+    const clipped = over ? `${text.slice(0, MAX_TURN_CHARS - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : text
     if (
       this.newestFirst.length >= MAX_TRANSCRIPT_TURNS ||
       this.chars + clipped.length > MAX_TRANSCRIPT_CHARS
     ) {
+      this.truncated = true
       return false
     }
+    if (over) this.clipped++
     this.chars += clipped.length
     this.newestFirst.push({ role, text: clipped, ...(timestamp ? { timestamp } : {}) })
     return true

@@ -398,6 +398,21 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
   })
 })
 
+test('Orca: notes cut transcripts, clipped messages, and dropped images in skipped', () => {
+  withHome(({ orca, repo, scan }) => {
+    writeProfile(orca, 'local-default', { repos: [{ id: 'r1', path: repo, displayName: 'App' }] })
+    const { db, chat, item } = openDomain(orca)
+    for (const id of ['s1', 's2', 's3']) chat(chatRecord(id, `r1::${repo}`))
+    for (let i = 0; i < 205; i++) item('s1', message('user', `msg ${i}`))
+    item('s2', message('user', `${'a'.repeat(7998)}😀more`))
+    item('s3', { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'See' }, { type: 'image-ref', id: 'i1' }] })
+    const plan = scan(); db.close()
+    const cutText = plan.sessions.find((s) => s.dedupeKey.endsWith(':s2')).transcript[0].text
+    assert.ok(cutText.length <= 8000 && cutText.endsWith('…') && !/[\uD800-\uDBFF]…$/.test(cutText))
+    assert.deepEqual(skippedLabels(plan), ['1 session', '1 long message', '1 image'])
+  })
+})
+
 test('Orca: replays the older journal, also for a chat not yet moved out of it', () => {
   withHome(({ home, orca, repo, scan }) => {
     const db = new DatabaseSync(join(orca, 'agent-session-journal.db'))
