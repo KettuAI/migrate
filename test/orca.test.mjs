@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -277,22 +278,25 @@ test('Orca: brings memory/journal/ files, with the same checks as other memories
   withHome(({ home, scan }) => {
     const memory = join(home, '.orca', 'bots', 'ops', 'memory')
     mkdirSync(join(memory, 'journal'), { recursive: true })
-    writeFileSync(join(memory, '2026-01.md'), 'Topic.\n')
+    writeFileSync(join(memory, 'Journal-2026-01.md'), 'Topic.\n')
     writeFileSync(join(memory, 'journal', '2026-01.md'), 'Shipped.\n')
+    writeFileSync(join(memory, 'journal', 'journal-2026-01.md'), 'Again.\n')
     writeFileSync(join(memory, 'journal', '2026-02.md'), `Used ${FAKE_KEY}\n`)
     writeFileSync(join(memory, 'journal', '2026-03.md'), 'x'.repeat(3 * 1024 * 1024))
-    writeFileSync(join(home, 'outside.md'), 'Not of the Bot.\n')
-    symlinkSync(join(home, 'outside.md'), join(memory, 'journal', '2026-04.md'))
+    // Links out of the Bot folder; Windows makes a junction without extra rights.
+    symlinkSync(home, join(memory, 'journal', '2026-04.md'), 'junction')
     const plan = scan()
     const files = plan.bots[0].memories.map((m) => m.filename)
-    assert.deepEqual(files, ['memory/2026-01.md', 'memory/journal/2026-01.md'])
+    const names = ['Journal-2026-01.md', 'journal/2026-01.md', 'journal/journal-2026-01.md']
+    assert.deepEqual(files, names.map((name) => `memory/${name}`))
     assert.ok(skippedLabels(plan).includes('ops/memory/journal/2026-02.md'))
     assert.ok(skippedLabels(plan).includes('ops/memory/journal/2026-04.md'))
     assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
     exportStandardBundle(plan, join(home, 'out'))
-    const out = join(home, 'out', 'bots', 'ops', 'memory')
-    assert.equal(readFileSync(join(out, '2026-01.md'), 'utf8'), 'Topic.\n')
-    assert.equal(readFileSync(join(out, 'journal', '2026-01.md'), 'utf8'), 'Shipped.\n')
+    const read = (name) => readFileSync(join(home, 'out/bots/ops/memory', name), 'utf8')
+    assert.equal(read('Journal-2026-01.md'), 'Topic.\n')
+    assert.equal(read('journal-journal-2026-01.md'), 'Shipped.\n')
+    assert.equal(read('journal-journal-journal-2026-01.md'), 'Again.\n')
   })
 })
 
