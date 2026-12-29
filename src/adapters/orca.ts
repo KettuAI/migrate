@@ -530,8 +530,9 @@ function scanOrcaBots(
       }
     }
 
-    const memoryDir = join(botDir, 'memory')
-    if (isDirectory(memoryDir) && isSafeSubpath(botDir, memoryDir)) {
+    for (const sub of ['memory', 'memory/journal']) {
+      const memoryDir = join(botDir, sub)
+      if (!isDirectory(memoryDir) || !isSafeSubpath(botDir, memoryDir)) break
       try {
         for (const mf of readdirSync(memoryDir).sort()) {
           if (!mf.endsWith('.md')) continue
@@ -540,7 +541,7 @@ function scanOrcaBots(
             skipped.push({
               source: 'orca',
               category: 'symlink-escape',
-              label: `${entry}/memory/${mf}`,
+              label: `${entry}/${sub}/${mf}`,
               reason: 'Memory symlink escapes bot directory',
               path: full,
             })
@@ -553,12 +554,12 @@ function scanOrcaBots(
             skipped.push({
               source: 'orca',
               category: 'secret-memory',
-              label: `${entry}/memory/${mf}`,
+              label: `${entry}/${sub}/${mf}`,
               reason: `Skipped memory file containing suspected secret (${hit})`,
               path: full,
             })
           } else if (content.trim().length > 0) {
-            memories.push({ filename: `memory/${mf}`, content })
+            memories.push({ filename: `${sub}/${mf}`, content })
           }
         }
       } catch (err) {

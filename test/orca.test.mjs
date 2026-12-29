@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { scanSources } from '../dist/lib.mjs'
+import { exportStandardBundle, scanSources } from '../dist/lib.mjs'
 
 const FAKE_KEY = ['sk', 'ant', 'api03', 'shouldnotbemigrated123456'].join('-')
 const T0 = Date.UTC(2026, 11, 20, 9)
@@ -270,6 +271,29 @@ test('Orca: a profile from before its database is read from orca-data.json', () 
       JSON.stringify({ repos: [{ id: 'r1', path: repo, displayName: 'App' }] }),
     )
     assert.deepEqual(scan().projects.map((p) => p.name), ['App'])
+  })
+})
+
+test('Orca: brings memory/journal/ files, with the same checks as other memories', () => {
+  withHome(({ home, scan }) => {
+    const memory = join(home, '.orca', 'bots', 'ops', 'memory')
+    mkdirSync(join(memory, 'journal'), { recursive: true })
+    writeFileSync(join(memory, 'Journal-2026-01.md'), 'Topic.\n')
+    writeFileSync(join(memory, 'journal', '2026-01.md'), 'Shipped.\n')
+    const cut = 'x'.repeat(239) // two long names that are the same once shortened
+    for (const end of ['a', 'b']) writeFileSync(join(memory, 'journal', `${cut}😀xxx${end}.md`), end)
+    writeFileSync(join(memory, 'journal', '2026-02.md'), `Used ${FAKE_KEY}\n`)
+    writeFileSync(join(memory, 'journal', '2026-03.md'), 'x'.repeat(3 * 1024 * 1024))
+    symlinkSync(home, join(memory, 'journal', '2026-04.md'), 'junction') // leads outside
+    const plan = scan()
+    assert.equal(plan.bots[0].memories.length, 4) // none of 02, 03 and 04
+    const notes = plan.skipped.map((s) => `${s.category} ${s.label.split('/').pop()}`)
+    assert.deepEqual(notes, ['secret-memory 2026-02.md', 'symlink-escape 2026-04.md'])
+    plan.bots[0].memories[0].filename = 'Journal-2026-01.md' // a plan need not say memory/
+    exportStandardBundle(plan, join(home, 'out'))
+    const read = (name) => readFileSync(join(home, 'out/bots/ops/memory', name), 'utf8')
+    const kept = ['Journal-2026-01', 'journal-2-2026-01', `journal-${cut}😀x`, `journal-2-${cut}`]
+    assert.deepEqual(kept.map((name) => read(`${name}.md`)), ['Topic.\n', 'Shipped.\n', 'a', 'b'])
   })
 })
 
