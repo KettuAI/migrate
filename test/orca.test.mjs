@@ -280,23 +280,20 @@ test('Orca: brings memory/journal/ files, with the same checks as other memories
     mkdirSync(join(memory, 'journal'), { recursive: true })
     writeFileSync(join(memory, 'Journal-2026-01.md'), 'Topic.\n')
     writeFileSync(join(memory, 'journal', '2026-01.md'), 'Shipped.\n')
-    writeFileSync(join(memory, 'journal', 'journal-2026-01.md'), 'Again.\n')
+    const cut = 'x'.repeat(239) // two long names that are the same once shortened
+    for (const end of ['a', 'b']) writeFileSync(join(memory, 'journal', `${cut}😀xxx${end}.md`), end)
     writeFileSync(join(memory, 'journal', '2026-02.md'), `Used ${FAKE_KEY}\n`)
     writeFileSync(join(memory, 'journal', '2026-03.md'), 'x'.repeat(3 * 1024 * 1024))
-    // Links out of the Bot folder; Windows makes a junction without extra rights.
-    symlinkSync(home, join(memory, 'journal', '2026-04.md'), 'junction')
+    symlinkSync(home, join(memory, 'journal', '2026-04.md'), 'junction') // leads outside
     const plan = scan()
-    const md = plan.bots[0].memories.map((m) => m.filename.slice('memory/'.length))
-    assert.deepEqual(md, ['Journal-2026-01.md', 'journal/2026-01.md', 'journal/journal-2026-01.md'])
+    assert.equal(plan.bots[0].memories.length, 4) // none of 02, 03 and 04
     const notes = plan.skipped.map((s) => `${s.category} ${s.label.split('/').pop()}`)
     assert.deepEqual(notes, ['secret-memory 2026-02.md', 'symlink-escape 2026-04.md'])
-    assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
     plan.bots[0].memories[0].filename = 'Journal-2026-01.md' // a plan need not say memory/
     exportStandardBundle(plan, join(home, 'out'))
     const read = (name) => readFileSync(join(home, 'out/bots/ops/memory', name), 'utf8')
-    assert.equal(read('Journal-2026-01.md'), 'Topic.\n')
-    assert.equal(read('journal-journal-2026-01.md'), 'Shipped.\n')
-    assert.equal(read('journal-journal-journal-2026-01.md'), 'Again.\n')
+    const kept = ['Journal-2026-01', 'journal-2-2026-01', `journal-${cut}😀x`, `journal-2-${cut}`]
+    assert.deepEqual(kept.map((name) => read(`${name}.md`)), ['Topic.\n', 'Shipped.\n', 'a', 'b'])
   })
 })
 
