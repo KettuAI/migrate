@@ -36,10 +36,12 @@ import {
   isInside,
   type OrcaCatalog,
   readActiveProfile,
+  readBotNames,
   readBotSchedules,
   readCatalog,
   record,
   type Row,
+  str,
 } from './orca-profile.js'
 import { scanOrcaSessions } from './orca-sessions.js'
 
@@ -461,6 +463,7 @@ function scanOrcaWorkspaces(
 
 function scanOrcaBots(
   botsDir: string,
+  botNames: Map<string, string>,
   schedules: Map<string, MigratedBotRoutine[]>,
   bots: MigratedBot[],
   skipped: SkippedItem[],
@@ -624,7 +627,10 @@ function scanOrcaBots(
       continue
     }
 
-    const firstHeading = roleMarkdown.match(/^#\s+(.+)$/m)?.[1]?.trim()
+    const botJson = join(botDir, 'bot.json')
+    const jsonName =
+      isFile(botJson) && isSafeSubpath(botDir, botJson) ? str(record(safeReadJson(botJson)).name) : null
+    const firstHeading = str(roleMarkdown.match(/^#\s+(.+)$/m)?.[1])
     const descLine = roleMarkdown
       .split('\n')
       .map((l) => l.trim())
@@ -633,7 +639,7 @@ function scanOrcaBots(
     bots.push({
       id: `orca-bot:${slugify(entry)}`,
       source: 'orca',
-      name: firstHeading || entry,
+      name: botNames.get(entry) ?? jsonName ?? firstHeading ?? entry,
       handle: `@${slugify(entry)}`,
       ...(descLine ? { description: descLine.slice(0, 140) } : {}),
       roleMarkdown,
@@ -740,7 +746,7 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   const schedules = documents
     ? readBotSchedules(documents, skipped)
     : new Map<string, MigratedBotRoutine[]>()
-  scanOrcaBots(roots.botsDir, schedules, bots, skipped, warnings)
+  scanOrcaBots(roots.botsDir, documents ? readBotNames(documents) : new Map(), schedules, bots, skipped, warnings)
   for (const [folder, routines] of schedules) {
     skipped.push({
       source: 'orca',

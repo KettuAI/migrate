@@ -478,6 +478,24 @@ test('Orca: a chat database in an unknown shape is reported, not taken for an em
   })
 })
 
+test('Orca: names Bots from profile, then bot.json, then SOUL.md heading or folder', () => {
+  withHome(({ home, orca, scan }) => {
+    const add = (dir, soul, name) => {
+      const p = join(home, '.orca', 'bots', dir)
+      mkdirSync(p, { recursive: true })
+      writeFileSync(join(p, 'SOUL.md'), soul)
+      if (name) writeFileSync(join(p, 'bot.json'), JSON.stringify({ name }))
+    }
+    add('b1', '# How I work\n', 'Json')
+    add('b2', '# How I work\n', 'From Json')
+    add('b3', '# From Heading\n')
+    add('b4', 'No heading.\n')
+    writeProfile(orca, 'local-default', { repos: [], bots: [{ id: '1', name: 'Release Helper', folder: 'C:\\bots\\b1' }] })
+    const byId = new Map(scan().bots.map((b) => [b.id, b.name]))
+    assert.deepEqual(['b1', 'b2', 'b3', 'b4'].map((d) => byId.get(`orca-bot:${d}`)), ['Release Helper', 'From Json', 'From Heading', 'b4'])
+  })
+})
+
 test('Orca: brings the schedules of Bots that a 5-field cron expression can say', () => {
   withHome(({ home, orca, scan }) => {
     const soul = join(home, '.orca', 'bots', 'ops')
