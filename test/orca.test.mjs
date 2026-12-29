@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { scanSources } from '../dist/lib.mjs'
+import { exportStandardBundle, scanSources } from '../dist/lib.mjs'
 
 const FAKE_KEY = ['sk', 'ant', 'api03', 'shouldnotbemigrated123456'].join('-')
 const T0 = Date.UTC(2026, 11, 20, 9)
@@ -270,6 +270,29 @@ test('Orca: a profile from before its database is read from orca-data.json', () 
       JSON.stringify({ repos: [{ id: 'r1', path: repo, displayName: 'App' }] }),
     )
     assert.deepEqual(scan().projects.map((p) => p.name), ['App'])
+  })
+})
+
+test('Orca: brings memory/journal/ files, with the same checks as other memories', () => {
+  withHome(({ home, scan }) => {
+    const memory = join(home, '.orca', 'bots', 'ops', 'memory')
+    mkdirSync(join(memory, 'journal'), { recursive: true })
+    writeFileSync(join(memory, '2026-01.md'), 'Topic.\n')
+    writeFileSync(join(memory, 'journal', '2026-01.md'), 'Shipped.\n')
+    writeFileSync(join(memory, 'journal', '2026-02.md'), `Used ${FAKE_KEY}\n`)
+    writeFileSync(join(memory, 'journal', '2026-03.md'), 'x'.repeat(3 * 1024 * 1024))
+    writeFileSync(join(home, 'outside.md'), 'Not of the Bot.\n')
+    symlinkSync(join(home, 'outside.md'), join(memory, 'journal', '2026-04.md'))
+    const plan = scan()
+    const files = plan.bots[0].memories.map((m) => m.filename)
+    assert.deepEqual(files, ['memory/2026-01.md', 'memory/journal/2026-01.md'])
+    assert.ok(skippedLabels(plan).includes('ops/memory/journal/2026-02.md'))
+    assert.ok(skippedLabels(plan).includes('ops/memory/journal/2026-04.md'))
+    assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
+    exportStandardBundle(plan, join(home, 'out'))
+    const out = join(home, 'out', 'bots', 'ops', 'memory')
+    assert.equal(readFileSync(join(out, '2026-01.md'), 'utf8'), 'Topic.\n')
+    assert.equal(readFileSync(join(out, 'journal', '2026-01.md'), 'utf8'), 'Shipped.\n')
   })
 })
 

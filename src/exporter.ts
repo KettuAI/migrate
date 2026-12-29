@@ -61,7 +61,8 @@ export function exportStandardBundle(plan: MigrationPlanV1, outDirInput: string)
         if (mem.filename === 'MEMORY.md') {
           writeFileSync(join(botDir, 'MEMORY.md'), mem.content, 'utf8')
         } else {
-          const memDir = join(botDir, 'memory')
+          const isJournal = mem.filename.startsWith('memory/journal/')
+          const memDir = join(botDir, 'memory', isJournal ? 'journal' : '')
           mkdirSync(memDir, { recursive: true })
           const safeName = basename(mem.filename)
           writeFileSync(join(memDir, safeName), mem.content, 'utf8')
