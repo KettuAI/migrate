@@ -157,14 +157,14 @@ function openDomain(orca) {
   return {
     db,
     item,
-    chat: (record, epoch = 'e1') => {
+    chat: (record, epoch = 'e1', activeAt = T0 + 60_000) => {
       const id = record.sessionId
       db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(id, JSON.stringify(record))
       db.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?)').run(
         id,
         record.location.workspaceId,
         epoch,
-        T0 + 60_000,
+        activeAt,
       )
     },
   }
@@ -395,6 +395,23 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
     }
     assert.deepEqual(plan.warnings.map((w) => w.code), ['orca-session-damaged'])
     assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
+  })
+})
+
+test('Orca: dates chats by last_activity_at, falling back to record.updatedAt then createdAt', () => {
+  withHome(({ orca, repo, scan }) => {
+    writeProfile(orca, 'local-default', { repos: [{ id: 'r1', path: repo, displayName: 'App' }] })
+    const { db, chat, item } = openDomain(orca)
+    chat(chatRecord('s1', `r1::${repo}`, { updatedAt: T0 + 86_400_000 }), 'e1', T0 + 60_000)
+    chat(chatRecord('s2', `r1::${repo}`, { updatedAt: T0 + 5_000 }), 'e1', 0)
+    chat(chatRecord('s3', `r1::${repo}`, { updatedAt: 0 }), 'e1', 0)
+    for (const id of ['s1', 's2', 's3']) item(id, message('user', `Hello ${id}`))
+    const plan = scan()
+    db.close()
+    assert.deepEqual(
+      plan.sessions.map((s) => s.updatedAt),
+      [T0 + 60_000, T0 + 5_000, T0].map((ms) => new Date(ms).toISOString()),
+    )
   })
 })
 
