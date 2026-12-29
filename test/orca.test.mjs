@@ -502,12 +502,14 @@ test('Orca: imports the Bots the profile lists, or every folder when the list ca
       writeProfile(orca, profile, documents)
       return scan().bots.map((bot) => bot.name)
     }
-    const listed = { bots: [{ folder: 'ops' }], botsNewerAgents: [{ folder: 'newer' }] }
+    const listed = { bots: [{ folder: join(home, 'ops') }], botsNewerAgents: [{ folder: 'newer' }] }
     assert.deepEqual(names('listed', listed), ['newer', 'ops'])
-    assert.ok(skippedLabels(scan()).includes('Bot directory old'))
+    const [item] = scan().skipped
+    assert.deepEqual([item.category, item.path], ['unsupported', join(home, '.orca/bots/old')])
+    assert.equal(item.reason, 'Not in the Bot list of the active Orca profile')
     assert.deepEqual(names('empty', { bots: [] }), [])
     const damaged = { bots: [], botsNewerAgents: '[{' }
-    const unsure = [{ botsNewerAgents: [] }, { bots: '[{' }, { bots: [{}] }, damaged]
+    const unsure = [{ botsNewerAgents: [] }, { bots: {} }, { bots: [{ folder: '..' }] }, damaged]
     unsure.forEach((documents, n) => assert.equal(names(`p${n}`, documents).length, 3))
   })
 })

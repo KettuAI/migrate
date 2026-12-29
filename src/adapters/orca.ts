@@ -471,7 +471,7 @@ function scanOrcaBots(
   if (!isDirectory(botsDir)) return
   let entries: string[]
   try {
-    entries = readdirSync(botsDir)
+    entries = readdirSync(botsDir).sort()
   } catch {
     return
   }

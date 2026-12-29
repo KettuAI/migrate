@@ -437,17 +437,13 @@ const NEVER_DUE = Date.UTC(9999, 0, 1)
 
 /** The Bots the profile lists, by folder name; null when the list cannot be trusted. */
 export function readBotList(documents: OrcaDocuments | null): Map<string, Row> | null {
-  if (!documents?.values.has('bots')) return null
-  const bots = new Map<string, Row>()
-  for (const domain of ['botsNewerAgents', 'bots']) {
-    if (documents.unreadable.has(domain)) return null
-    for (const bot of ((documents.values.get(domain) ?? []) as unknown[]).map(record)) {
-      const folder = str(bot.folder)
-      if (!folder) return null
-      bots.set(basename(folder), bot)
-    }
-  }
-  return bots
+  const keys = ['botsNewerAgents', 'bots']
+  if (!documents?.values.has('bots') || keys.some((k) => documents.unreadable.has(k))) return null
+  const lists = keys.map((key) => documents.values.get(key) ?? [])
+  if (!lists.every((list) => Array.isArray(list))) return null
+  const rows = lists.flat().map(record)
+  const bots = new Map<string, Row>(rows.map((bot) => [basename(str(bot.folder) ?? ''), bot]))
+  return ['', '.', '..'].some((name) => bots.has(name)) ? null : bots
 }
 
 /** The schedules of each Bot, by the name of its folder. */
