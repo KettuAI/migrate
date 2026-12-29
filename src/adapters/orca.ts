@@ -36,10 +36,12 @@ import {
   isInside,
   type OrcaCatalog,
   readActiveProfile,
+  readBotNames,
   readBotSchedules,
   readCatalog,
   record,
   type Row,
+  str,
 } from './orca-profile.js'
 import { scanOrcaSessions } from './orca-sessions.js'
 
@@ -258,6 +260,7 @@ function readEarlierSessions(
   projectMap: Map<string, MigratedProject>,
   sessions: MigratedSession[],
   skipped: SkippedItem[],
+  losses: { truncated: number; clipped: number },
 ): boolean {
   const recordColumns = listColumns(db, 'agent_session_records')
   const recordFields = [
@@ -338,7 +341,7 @@ function readEarlierSessions(
     const found = nativeSessionId ? native.has(harnessId, canonicalConfigDir, nativeSessionId) : false
     const resumable = found === true || (found === null && !isolated)
 
-    const transcript = new TranscriptBuilder()
+    const transcript = new TranscriptBuilder(losses)
     if (found !== true && newestFirst) {
       for (const item of newestFirst.iterate(recId) as Iterable<Row>) {
         const message = readEarlierMessage(item)
@@ -461,6 +464,7 @@ function scanOrcaWorkspaces(
 
 function scanOrcaBots(
   botsDir: string,
+  botNames: Map<string, string>,
   schedules: Map<string, MigratedBotRoutine[]>,
   bots: MigratedBot[],
   skipped: SkippedItem[],
@@ -530,8 +534,9 @@ function scanOrcaBots(
       }
     }
 
-    const memoryDir = join(botDir, 'memory')
-    if (isDirectory(memoryDir) && isSafeSubpath(botDir, memoryDir)) {
+    for (const sub of ['memory', 'memory/journal']) {
+      const memoryDir = join(botDir, sub)
+      if (!isDirectory(memoryDir) || !isSafeSubpath(botDir, memoryDir)) break
       try {
         for (const mf of readdirSync(memoryDir).sort()) {
           if (!mf.endsWith('.md')) continue
@@ -540,7 +545,7 @@ function scanOrcaBots(
             skipped.push({
               source: 'orca',
               category: 'symlink-escape',
-              label: `${entry}/memory/${mf}`,
+              label: `${entry}/${sub}/${mf}`,
               reason: 'Memory symlink escapes bot directory',
               path: full,
             })
@@ -553,12 +558,12 @@ function scanOrcaBots(
             skipped.push({
               source: 'orca',
               category: 'secret-memory',
-              label: `${entry}/memory/${mf}`,
+              label: `${entry}/${sub}/${mf}`,
               reason: `Skipped memory file containing suspected secret (${hit})`,
               path: full,
             })
           } else if (content.trim().length > 0) {
-            memories.push({ filename: `memory/${mf}`, content })
+            memories.push({ filename: `${sub}/${mf}`, content })
           }
         }
       } catch (err) {
@@ -623,7 +628,10 @@ function scanOrcaBots(
       continue
     }
 
-    const firstHeading = roleMarkdown.match(/^#\s+(.+)$/m)?.[1]?.trim()
+    const botJson = join(botDir, 'bot.json')
+    const jsonName =
+      isFile(botJson) && isSafeSubpath(botDir, botJson) ? str(record(safeReadJson(botJson)).name) : null
+    const firstHeading = str(roleMarkdown.match(/^#\s+(.+)$/m)?.[1])
     const descLine = roleMarkdown
       .split('\n')
       .map((l) => l.trim())
@@ -632,7 +640,7 @@ function scanOrcaBots(
     bots.push({
       id: `orca-bot:${slugify(entry)}`,
       source: 'orca',
-      name: firstHeading || entry,
+      name: botNames.get(entry) ?? jsonName ?? firstHeading ?? entry,
       handle: `@${slugify(entry)}`,
       ...(descLine ? { description: descLine.slice(0, 140) } : {}),
       roleMarkdown,
@@ -647,9 +655,11 @@ function scanOrcaBots(
 function scanOrcaRepoScripts(
   projectMap: Map<string, MigratedProject>,
   repoInitScripts: MigratedRepoInitScript[],
+  catalog: OrcaCatalog | null,
 ): void {
   for (const project of projectMap.values()) {
     for (const filename of ['orca.yaml', '.worktreeinclude']) {
+      if (filename === 'orca.yaml' && catalog?.localOnlyHooks.has(project.path)) continue
       const filePath = join(project.path, filename)
       if (!isFile(filePath)) continue
       const content = safeReadText(filePath, 64 * 1024)
@@ -722,7 +732,9 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   }
 
   const native = new NativeSessions(opts.homeDir)
+  const losses = { truncated: 0, clipped: 0, images: 0 }
   scanOrcaSessions({
+    losses,
     appDataDir: roots.appDataDir,
     homeDir: opts.homeDir,
     native,
@@ -732,14 +744,20 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
     skipped,
     warnings,
     readEarlier: (db) =>
-      readEarlierSessions(db, opts.homeDir, native, roots.appDataDir, projectMap, sessions, skipped),
+      readEarlierSessions(db, opts.homeDir, native, roots.appDataDir, projectMap, sessions, skipped, losses),
   })
+  const report = (n: number, thing: string, reason: string) => {
+    if (n) skipped.push({ source: 'orca', category: 'unsupported', label: counted(n, thing), reason })
+  }
+  report(losses.truncated, 'session', 'Only their latest messages were kept')
+  report(losses.clipped, 'long message', 'Cut to fit the message length limit')
+  report(losses.images, 'image', 'Attached images are not migrated')
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap, catalog)
   const schedules = documents
     ? readBotSchedules(documents, skipped)
     : new Map<string, MigratedBotRoutine[]>()
-  scanOrcaBots(roots.botsDir, schedules, bots, skipped, warnings)
+  scanOrcaBots(roots.botsDir, documents ? readBotNames(documents) : new Map(), schedules, bots, skipped, warnings)
   for (const [folder, routines] of schedules) {
     skipped.push({
       source: 'orca',
@@ -748,7 +766,7 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
       reason: 'The folder of their Bot no longer exists',
     })
   }
-  scanOrcaRepoScripts(projectMap, repoInitScripts)
+  scanOrcaRepoScripts(projectMap, repoInitScripts, catalog)
 
   return {
     detected,

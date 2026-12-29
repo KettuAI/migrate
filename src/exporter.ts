@@ -57,13 +57,24 @@ export function exportStandardBundle(plan: MigrationPlanV1, outDirInput: string)
         writeFileSync(join(botDir, 'ROLE.md'), bot.roleMarkdown, 'utf8')
       }
 
+      // Kettu's offline importer reads only memory/ itself, so journals go there, within 255 bytes.
+      const flat = bot.memories.filter((mem) => !mem.filename.startsWith('memory/journal/'))
+      const taken = new Set(flat.map((mem) => basename(mem.filename).toLowerCase()))
       for (const mem of bot.memories) {
         if (mem.filename === 'MEMORY.md') {
           writeFileSync(join(botDir, 'MEMORY.md'), mem.content, 'utf8')
         } else {
           const memDir = join(botDir, 'memory')
           mkdirSync(memDir, { recursive: true })
-          const safeName = basename(mem.filename)
+          let safeName = basename(mem.filename)
+          if (mem.filename.startsWith('memory/journal/')) {
+            const chars = [...basename(safeName, '.md')]
+            for (let n = 1; n === 1 || taken.has(safeName.toLowerCase()); n++) {
+              const head = n > 1 ? `journal-${n}-` : 'journal-'
+              while (Buffer.byteLength(safeName = `${head}${chars.join('')}.md`) > 255) chars.pop()
+            }
+            taken.add(safeName.toLowerCase())
+          }
           writeFileSync(join(memDir, safeName), mem.content, 'utf8')
         }
       }

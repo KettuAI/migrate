@@ -50,6 +50,7 @@ export interface OrcaSessionScan {
   warnings: MigrationWarning[]
   /** Reads a database of an earlier layout; false when it is none of those either. */
   readEarlier: (db: DatabaseSync) => boolean
+  losses: { truncated: number; clipped: number; images: number }
 }
 
 interface Chat {
@@ -58,12 +59,14 @@ interface Chat {
   epoch: string | null
   record: Row
   activeAt: number
+  transcriptFull?: boolean
 }
 
 interface ChatMessage {
   role: 'user' | 'assistant'
   text: string
   at?: string
+  images: number
 }
 
 interface ChatStore {
@@ -87,14 +90,15 @@ function iso(value: unknown): string | undefined {
 }
 
 /** The text of a stored message; null for anything else, such as a tool call. */
-function messageOf(body: Row): { role: 'user' | 'assistant'; texts: string[] } | null {
+function messageOf(body: Row): { role: 'user' | 'assistant'; texts: string[]; images: number } | null {
   if (body.kind !== 'message' || (body.role !== 'user' && body.role !== 'assistant')) return null
   // A notice that mail from other agents came in is written under the user's name.
   if (record(record(body.from).orchestration).message === 'mail-notice') return null
-  const texts = (Array.isArray(body.blocks) ? body.blocks.map(record) : []).flatMap((block) =>
+  const blocks = Array.isArray(body.blocks) ? body.blocks.map(record) : []
+  const texts = blocks.flatMap((block) =>
     block.type === 'text' && typeof block.text === 'string' ? [block.text] : [],
   )
-  return { role: body.role, texts }
+  return { role: body.role, texts, images: blocks.filter((block) => block.type === 'image-ref').length }
 }
 
 /** Chats the user deleted stay in the database until Orca clears them out. */
@@ -156,12 +160,12 @@ function openDomain(db: DatabaseSync, tables: Set<string>, older: ChatStore | nu
         const message = messageOf(record(payload.body))
         if (!message) continue
         let text = message.texts.join('\n\n')
-        if (tail && message.role === 'assistant' && message.texts.length === 1) {
+        if (!chat.transcriptFull && tail && message.role === 'assistant' && message.texts.length === 1) {
           const after = Number(payload.revision ?? 0)
           const parts = tail.all(chat.id, chat.epoch, String(row.item_id), after) as Row[]
           text += parts.map((part) => String(part.text)).join('')
         }
-        yield { role: message.role, text, at: iso(payload.observedAt) }
+        yield { role: message.role, text, at: iso(payload.observedAt), images: message.images }
       }
     },
     firstPromptOf(chat) {
@@ -205,6 +209,7 @@ function openJournal(db: DatabaseSync, tables: Set<string>): ChatStore {
           role: message.role,
           text: message.texts.join('\n\n'),
           at: items.get(itemId)?.at ?? iso(at),
+          images: message.images,
         })
       }
     }
@@ -356,10 +361,12 @@ function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan): Outcome 
     configDirOf(chat.record, harnessId, scan),
     scan.native,
   )
-  const transcript = new TranscriptBuilder()
+  const transcript = new TranscriptBuilder(scan.losses)
   if (!seen) {
     for (const message of store.messagesOf(chat)) {
-      if (!transcript.addOlder(message.role, message.text, message.at)) break
+      scan.losses.images += message.images
+      if (chat.transcriptFull) continue
+      if (!transcript.addOlder(message.role, message.text, message.at)) chat.transcriptFull = true
     }
   }
   if (transcript.omitted > 0) {
@@ -400,7 +407,7 @@ function readChat(chat: Chat, store: ChatStore, scan: OrcaSessionScan): Outcome 
     tier: resumable ? 'A' : 'C',
     ...(model ? { model } : {}),
     createdAt: iso(createdAt),
-    updatedAt: iso(Math.max(chat.activeAt, millis(chat.record.updatedAt), createdAt)),
+    updatedAt: iso(chat.activeAt) ?? iso(chat.record.updatedAt) ?? iso(createdAt),
     turnCount: store.countOf(chat) ?? (resumable ? undefined : turns.length),
     ...(turns.length > 0 ? { transcript: turns } : {}),
   })
