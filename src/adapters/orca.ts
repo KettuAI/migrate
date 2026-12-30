@@ -591,6 +591,15 @@ function scanOrcaBots(
         // ignore unreadable skills dir
       }
     }
+    if (skillRefs.length > 0) {
+      skipped.push({
+        source: 'orca',
+        category: 'unsupported',
+        label: `${entry}: ${counted(skillRefs.length, 'skill')}`,
+        reason: 'Only skill names are migrated; copy the files from .agents/skills in its folder',
+        path: skillsDir,
+      })
+    }
 
     const routines: MigratedBotRoutine[] = [...(schedules.get(entry) ?? [])]
     schedules.delete(entry)

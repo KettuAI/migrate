@@ -263,6 +263,20 @@ test('Orca: parts that an older version outdated, and a damaged document, do not
   })
 })
 
+test('Orca: says how many skills of each Bot had only their names migrated', () => {
+  withHome(({ home, scan }) => {
+    const skills = join(home, '.orca', 'bots', 'ops', '.agents', 'skills')
+    for (const name of ['deploy', 'triage']) mkdirSync(join(skills, name), { recursive: true })
+    mkdirSync(join(home, '.orca', 'bots', 'plain'))
+    writeFileSync(join(home, '.orca', 'bots', 'plain', 'SOUL.md'), 'No skills.\n')
+    const plan = scan()
+    const ops = plan.bots.find((bot) => bot.id === 'orca-bot:ops')
+    assert.deepEqual(ops.skillRefs, ['deploy', 'triage'])
+    const notes = plan.skipped.map((item) => [item.category, item.label, item.path])
+    assert.deepEqual(notes, [['unsupported', 'ops: 2 skills', skills]])
+  })
+})
+
 test('Orca: notes settings scripts in skipped and drops orca.yaml when local-only', () => {
   withHome(({ home, orca, repo, scan }) => {
     const other = makeRepo(join(home, 'code', 'other'))
