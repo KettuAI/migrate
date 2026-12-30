@@ -14,7 +14,7 @@ This repository welcomes community pull requests alongside bug reports and adapt
 
 ### What pull requests are welcome
 
-- **Small fixes (up to 50 changed lines) and documentation**: welcome directly, linked to an issue when one exists.
+- **Small fixes (up to 100 non-test changed lines) and documentation**: welcome directly, linked to an issue when one exists.
 - **Anything larger, and every new feature, UI change, architecture change, or new dependency**: **open or join an issue first** and write the code once the issue is labeled `ready`, `good first issue`, or `help wanted`. Pull requests without an approved issue do not pass the checks, and unsolicited refactors may be closed.
 
 ### Pull request workflow
