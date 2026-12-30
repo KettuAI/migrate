@@ -149,6 +149,39 @@ test('T3 Code v2: names the agent, resumes what is on disk and brings the text o
   })
 })
 
+test('T3 Code v2: keeps scratch folders as working directories and lists only Git worktrees', () => {
+  withHome(({ home, repo, userdata }) => {
+    const scratch = join(userdata, 'scratch')
+    const folder = join(scratch, 'session')
+    mkdirSync(folder, { recursive: true })
+    keepClaudeRecord(join(home, '.claude'), CLAUDE_ID)
+
+    const linked = join(home, 'linked')
+    const gitDir = join(repo, '.git', 'worktrees', 'linked')
+    mkdirSync(gitDir, { recursive: true })
+    mkdirSync(linked)
+    writeFileSync(join(gitDir, 'commondir'), '../..\n')
+    writeFileSync(join(linked, '.git'), `gitdir: ${gitDir}\n`)
+
+    const store = createV2(join(userdata, 'statev2.sqlite'))
+    store.project('p1', 'Scratch', scratch)
+    store.project('p2', 'App', repo)
+    store.thread('scratch', { driver: 'claudeAgent', nativeId: CLAUDE_ID, payload: { worktreePath: folder } })
+    store.thread('linked', { driver: 'codex', projectId: 'p2', payload: { worktreePath: linked } })
+    store.message('linked', 1, 'user', 'Hi')
+    store.db.close()
+
+    const plan = scanSources(['t3'], { homeDir: home })
+    const session = plan.sessions.find((s) => s.cwd === folder)
+    assert.equal(session.projectRoot, scratch)
+    assert.equal(session.tier, 'A')
+    assert.equal(session.externalWorktree, false)
+    assert.deepEqual(plan.projects.find((p) => p.path === scratch).worktreePaths, [])
+    assert.equal(plan.sessions.find((s) => s.cwd === linked).externalWorktree, true)
+    assert.deepEqual(plan.projects.find((p) => p.path === repo).worktreePaths, [linked])
+  })
+})
+
 test('T3 Code v2: a provider with its own folder is looked up there', () => {
   withHome(({ home, repo, userdata }) => {
     const store = createV2(join(userdata, 'statev2.sqlite'))
