@@ -372,13 +372,12 @@ function scanT3Database(
 
       // A folder that is gone still belongs to the repository around it, when there is one.
       const attr = resolveGitAttribution(cwd)
-      const isWorktree = attr.isWorktree || (worktree !== undefined && cwd !== projectPath)
       const projectRoot =
         projectPath && isDirectory(projectPath) ? projectPath : canonicalizePath(attr.projectRoot)
       if (isDirectory(projectRoot)) {
         registerProject(projectMap, projectRoot, projectRoot === projectPath ? undefined : basename(projectRoot))
         const project = projectMap.get(projectRoot)
-        if (project && isWorktree && isDirectory(cwd) && !project.worktreePaths.includes(cwd)) {
+        if (project && attr.isWorktree && isDirectory(cwd) && !project.worktreePaths.includes(cwd)) {
           project.worktreePaths.push(cwd)
         }
       }
@@ -395,7 +394,7 @@ function scanT3Database(
           `T3 thread (${basename(cwd)})`,
         cwd,
         projectRoot,
-        externalWorktree: isWorktree,
+        externalWorktree: attr.isWorktree,
         ...(branch ? { branch } : {}),
         tier: resumable ? 'A' : 'C',
         ...(thread.model ? { model: thread.model } : {}),
