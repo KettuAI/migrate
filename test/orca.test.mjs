@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { scanSources } from '../dist/lib.mjs'
+import { exportStandardBundle, scanSources } from '../dist/lib.mjs'
 
 const FAKE_KEY = ['sk', 'ant', 'api03', 'shouldnotbemigrated123456'].join('-')
 const T0 = Date.UTC(2026, 11, 20, 9)
@@ -156,14 +157,14 @@ function openDomain(orca) {
   return {
     db,
     item,
-    chat: (record, epoch = 'e1') => {
+    chat: (record, epoch = 'e1', activeAt = T0 + 60_000) => {
       const id = record.sessionId
       db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(id, JSON.stringify(record))
       db.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?)').run(
         id,
         record.location.workspaceId,
         epoch,
-        T0 + 60_000,
+        activeAt,
       )
     },
   }
@@ -276,6 +277,30 @@ test('Orca: says how many skills of each Bot had only their names migrated', () 
   })
 })
 
+test('Orca: notes settings scripts in skipped and drops orca.yaml when local-only', () => {
+  withHome(({ home, orca, repo, scan }) => {
+    const other = makeRepo(join(home, 'code', 'other'))
+    writeFileSync(join(repo, 'orca.yaml'), 'setup:\n  - npm ci\n')
+    writeFileSync(join(repo, '.worktreeinclude'), '.env.example\n')
+    writeFileSync(join(other, 'orca.yaml'), 'setup:\n  - pnpm i\n')
+    writeProfile(orca, 'local-default', {
+      repos: [
+        { id: 'r1', path: repo, displayName: 'App', hookSettings: { commandSourcePolicy: 'local-only', scripts: { setup: 'make bootstrap' } } },
+        { id: 'r2', path: other, displayName: 'Other', hookSettings: { scripts: { archive: 'rm -rf dist' } } },
+      ],
+    })
+    const plan = scan()
+    assert.deepEqual(
+      plan.repoInitScripts.map((s) => [s.projectPath, s.filename]),
+      [
+        [repo, '.worktreeinclude'],
+        [other, 'orca.yaml'],
+      ],
+    )
+    assert.deepEqual(skippedLabels(plan), ['Project App scripts', 'Project Other scripts'])
+  })
+})
+
 test('Orca: a profile from before its database is read from orca-data.json', () => {
   withHome(({ orca, repo, scan }) => {
     mkdirSync(join(orca, 'profiles', 'local-default'), { recursive: true })
@@ -284,6 +309,29 @@ test('Orca: a profile from before its database is read from orca-data.json', () 
       JSON.stringify({ repos: [{ id: 'r1', path: repo, displayName: 'App' }] }),
     )
     assert.deepEqual(scan().projects.map((p) => p.name), ['App'])
+  })
+})
+
+test('Orca: brings memory/journal/ files, with the same checks as other memories', () => {
+  withHome(({ home, scan }) => {
+    const memory = join(home, '.orca', 'bots', 'ops', 'memory')
+    mkdirSync(join(memory, 'journal'), { recursive: true })
+    writeFileSync(join(memory, 'Journal-2026-01.md'), 'Topic.\n')
+    writeFileSync(join(memory, 'journal', '2026-01.md'), 'Shipped.\n')
+    const cut = 'x'.repeat(239) // two long names that are the same once shortened
+    for (const end of ['a', 'b']) writeFileSync(join(memory, 'journal', `${cut}😀xxx${end}.md`), end)
+    writeFileSync(join(memory, 'journal', '2026-02.md'), `Used ${FAKE_KEY}\n`)
+    writeFileSync(join(memory, 'journal', '2026-03.md'), 'x'.repeat(3 * 1024 * 1024))
+    symlinkSync(home, join(memory, 'journal', '2026-04.md'), 'junction') // leads outside
+    const plan = scan()
+    assert.equal(plan.bots[0].memories.length, 4) // none of 02, 03 and 04
+    const notes = plan.skipped.map((s) => `${s.category} ${s.label.split('/').pop()}`)
+    assert.deepEqual(notes, ['secret-memory 2026-02.md', 'symlink-escape 2026-04.md'])
+    plan.bots[0].memories[0].filename = 'Journal-2026-01.md' // a plan need not say memory/
+    exportStandardBundle(plan, join(home, 'out'))
+    const read = (name) => readFileSync(join(home, 'out/bots/ops/memory', name), 'utf8')
+    const kept = ['Journal-2026-01', 'journal-2-2026-01', `journal-${cut}😀x`, `journal-2-${cut}`]
+    assert.deepEqual(kept.map((name) => read(`${name}.md`)), ['Topic.\n', 'Shipped.\n', 'a', 'b'])
   })
 })
 
@@ -351,7 +399,11 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
         providerHandleChain: [{ linkId: 'l', handle: { transport: 'acp', agent: 'kiro', nativeId: 'k1' } }],
       }),
     )
+    const blocks = [{ type: 'text', text: 'Older' }, { type: 'image-ref', id: 'i1' }]
+    item('s9', { kind: 'message', role: 'user', blocks })
+    item('s9', message('user', 'Just outside the limit'))
     item('s9', message('user', 'Asked another agent'))
+    for (let i = 1; i < 200; i++) item('s9', message('assistant', `msg ${i}`))
 
     const plan = scan()
     db.close()
@@ -385,6 +437,24 @@ test('Orca: resumes a chat whose record is there and brings the text of the othe
     }
     assert.deepEqual(plan.warnings.map((w) => w.code), ['orca-session-damaged'])
     assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
+    assert.deepEqual(skippedLabels(plan).slice(-2), ['1 session', '1 image'])
+  })
+})
+
+test('Orca: dates chats by last_activity_at, falling back to record.updatedAt then createdAt', () => {
+  withHome(({ orca, repo, scan }) => {
+    writeProfile(orca, 'local-default', { repos: [{ id: 'r1', path: repo, displayName: 'App' }] })
+    const { db, chat, item } = openDomain(orca)
+    chat(chatRecord('s1', `r1::${repo}`, { updatedAt: T0 + 86_400_000 }), 'e1', T0 + 60_000)
+    chat(chatRecord('s2', `r1::${repo}`, { updatedAt: T0 + 5_000 }), 'e1', 0)
+    chat(chatRecord('s3', `r1::${repo}`, { updatedAt: 0 }), 'e1', 0)
+    for (const id of ['s1', 's2', 's3']) item(id, message('user', `Hello ${id}`))
+    const plan = scan()
+    db.close()
+    assert.deepEqual(
+      plan.sessions.map((s) => s.updatedAt),
+      [T0 + 60_000, T0 + 5_000, T0].map((ms) => new Date(ms).toISOString()),
+    )
   })
 })
 
@@ -448,6 +518,24 @@ test('Orca: a chat database in an unknown shape is reported, not taken for an em
     const plan = scan()
     assert.equal(plan.sessions.length, 0)
     assert.deepEqual(plan.warnings.map((w) => w.code), ['orca-sessions-unknown'])
+  })
+})
+
+test('Orca: names Bots from profile, then bot.json, then SOUL.md heading or folder', () => {
+  withHome(({ home, orca, scan }) => {
+    const add = (dir, soul, name) => {
+      const p = join(home, '.orca', 'bots', dir)
+      mkdirSync(p, { recursive: true })
+      writeFileSync(join(p, 'SOUL.md'), soul)
+      if (name) writeFileSync(join(p, 'bot.json'), JSON.stringify({ name }))
+    }
+    add('b1', '# How I work\n', 'Json')
+    add('b2', '# How I work\n', 'From Json')
+    add('b3', '# From Heading\n')
+    add('b4', 'No heading.\n')
+    writeProfile(orca, 'local-default', { repos: [], bots: [{ id: '1', name: 'Release Helper', folder: 'C:\\bots\\b1' }] })
+    const byId = new Map(scan().bots.map((b) => [b.id, b.name]))
+    assert.deepEqual(['b1', 'b2', 'b3', 'b4'].map((d) => byId.get(`orca-bot:${d}`)), ['Release Helper', 'From Json', 'From Heading', 'b4'])
   })
 })
 

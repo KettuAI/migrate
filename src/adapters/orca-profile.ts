@@ -1,4 +1,4 @@
-import { basename, dirname, isAbsolute, join, relative } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   MigratedBotRoutine,
@@ -36,6 +36,8 @@ export interface OrcaCatalog {
   folders: Map<string, OrcaPlace>
   /** Worktrees the user archived or took off the list. */
   leftOut: Set<string>
+  /** Project roots whose Orca hook policy ignores `orca.yaml`. */
+  localOnlyHooks: Set<string>
 }
 
 /** The active profile's state, one document for each top-level key. */
@@ -284,7 +286,7 @@ export function readCatalog(
     return Array.isArray(value) ? value.map(record) : []
   }
   if (documents.unreadable.has('repos')) return null
-  const catalog: OrcaCatalog = { repos: new Map(), folders: new Map(), leftOut: new Set() }
+  const catalog: OrcaCatalog = { repos: new Map(), folders: new Map(), leftOut: new Set(), localOnlyHooks: new Set() }
   const counts = { hidden: 0, remote: 0 }
   const skip = (label: string, reason: string, path?: string): void => {
     skipped.push({
@@ -318,7 +320,14 @@ export function readCatalog(
       continue
     }
     if (!isAbsolute(path) || isCredentialPath(path)) continue
-    catalog.repos.set(id, listed(path, str(repo.displayName) ?? basename(path)))
+    const name = str(repo.displayName) ?? basename(path)
+    const place = listed(path, name)
+    catalog.repos.set(id, place)
+    const hooks = record(repo.hookSettings)
+    if (str(hooks.commandSourcePolicy) === 'local-only') catalog.localOnlyHooks.add(place.projectRoot)
+    if (projectMap.has(place.projectRoot) && Object.values(record(hooks.scripts)).some((v) => str(v) !== null)) {
+      skip(`Project ${name} scripts`, 'Setup and archive scripts set in Orca settings are not migrated', place.path)
+    }
     if (Array.isArray(repo.forgottenWorktreePaths)) {
       const paths = repo.forgottenWorktreePaths.map(str).filter((p): p is string => p !== null)
       forgotten.set(id, new Set(paths.map(canonicalizePath)))
@@ -434,6 +443,19 @@ function toCron(raw: string): string | null {
 
 /** From this start on, a schedule only stands for the events beside it and never comes due. */
 const NEVER_DUE = Date.UTC(9999, 0, 1)
+
+/** The names of Bots in the active profile, by folder name. */
+export function readBotNames(documents: OrcaDocuments): Map<string, string> {
+  const names = new Map<string, string>()
+  for (const domain of ['botsNewerAgents', 'bots']) {
+    const bots = documents.values.get(domain)
+    for (const bot of Array.isArray(bots) ? bots.map(record) : []) {
+      const key = win32.basename(str(bot.folder) ?? ''), name = str(bot.name)
+      if (key && name) names.set(key, name)
+    }
+  }
+  return names
+}
 
 /** The schedules of each Bot, by the name of its folder. */
 export function readBotSchedules(
