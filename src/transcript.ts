@@ -47,6 +47,8 @@ export class TranscriptBuilder {
   private readonly newestFirst: MigratedTranscriptTurn[] = []
   private chars = 0
 
+  constructor(private readonly losses = { truncated: 0, clipped: 0 }) {}
+
   /** Adds an older turn; false once the transcript is full. */
   addOlder(role: MigratedTranscriptTurn['role'], raw: string, timestamp?: string): boolean {
     const text = role === 'user' ? typedText(raw) : raw.trim()
@@ -55,13 +57,16 @@ export class TranscriptBuilder {
       this.omitted++
       return true
     }
-    const clipped = text.slice(0, MAX_TURN_CHARS)
+    const over = text.length > MAX_TURN_CHARS
+    const clipped = over ? `${text.slice(0, MAX_TURN_CHARS - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : text
     if (
       this.newestFirst.length >= MAX_TRANSCRIPT_TURNS ||
       this.chars + clipped.length > MAX_TRANSCRIPT_CHARS
     ) {
+      this.losses.truncated++
       return false
     }
+    if (over) this.losses.clipped++
     this.chars += clipped.length
     this.newestFirst.push({ role, text: clipped, ...(timestamp ? { timestamp } : {}) })
     return true

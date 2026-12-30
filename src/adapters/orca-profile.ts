@@ -37,6 +37,8 @@ export interface OrcaCatalog {
   folders: Map<string, OrcaPlace>
   /** Worktrees the user archived or took off the list. */
   leftOut: Set<string>
+  /** Project roots whose Orca hook policy ignores `orca.yaml`. */
+  localOnlyHooks: Set<string>
 }
 
 /** The active profile's state, one document for each top-level key. */
@@ -131,8 +133,10 @@ function joinParts(rows: Iterable<Row>): { value: unknown; damaged: boolean } {
   for (const row of rows) {
     try {
       const path = JSON.parse(String(row.part_key)) as string[]
-      // As a key, this would swap out what the value is made of.
-      if (path.includes('__proto__')) throw new Error('unusable part key')
+      // As a key, `__proto__` would swap out what the value is made of, also from inside a list.
+      if (path.some((key) => typeof key === 'object' || key === '__proto__')) {
+        throw new Error('unusable part key')
+      }
       const part: unknown = JSON.parse(String(row.payload))
       const last = path.pop()
       if (last === undefined) {
@@ -294,7 +298,7 @@ export function readCatalog(
     return Array.isArray(value) ? value.map(record) : []
   }
   if (documents.unreadable.has('repos')) return null
-  const catalog: OrcaCatalog = { repos: new Map(), folders: new Map(), leftOut: new Set() }
+  const catalog: OrcaCatalog = { repos: new Map(), folders: new Map(), leftOut: new Set(), localOnlyHooks: new Set() }
   const counts = { hidden: 0, remote: 0 }
   const skip = (label: string, reason: string, path?: string): void => {
     skipped.push({
@@ -328,7 +332,14 @@ export function readCatalog(
       continue
     }
     if (!isAbsolute(path) || isCredentialPath(path)) continue
-    catalog.repos.set(id, listed(path, str(repo.displayName) ?? basename(path)))
+    const name = str(repo.displayName) ?? basename(path)
+    const place = listed(path, name)
+    catalog.repos.set(id, place)
+    const hooks = record(repo.hookSettings)
+    if (str(hooks.commandSourcePolicy) === 'local-only') catalog.localOnlyHooks.add(place.projectRoot)
+    if (projectMap.has(place.projectRoot) && Object.values(record(hooks.scripts)).some((v) => str(v) !== null)) {
+      skip(`Project ${name} scripts`, 'Setup and archive scripts set in Orca settings are not migrated', place.path)
+    }
     if (Array.isArray(repo.forgottenWorktreePaths)) {
       const paths = repo.forgottenWorktreePaths.map(str).filter((p): p is string => p !== null)
       forgotten.set(id, new Set(paths.map(canonicalizePath)))
@@ -487,6 +498,22 @@ export function readBotList(
   const rows = lists.flat().map(record)
   const bots = new Map<string, Row>(rows.map((bot) => [folderName(bot.folder), bot]))
   return [...bots.keys()].some((name) => UNUSABLE.test(name)) ? null : bots
+}
+
+/** The names of Bots in the active profile, by folder name. */
+export function readBotNames(
+  documents: OrcaDocuments,
+  folderName: FolderName,
+): Map<string, string> {
+  const names = new Map<string, string>()
+  for (const domain of BOT_LISTS) {
+    const bots = documents.values.get(domain)
+    for (const bot of Array.isArray(bots) ? bots.map(record) : []) {
+      const name = str(bot.name)
+      if (name) names.set(folderName(bot.folder), name)
+    }
+  }
+  return names
 }
 
 /** The schedules of each Bot, by the name of its folder. */
