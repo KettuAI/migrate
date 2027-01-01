@@ -507,6 +507,36 @@ test('Orca: a chat database in an unknown shape is reported, not taken for an em
   })
 })
 
+test('Orca: reports SSH host configurations without their private fields', () => {
+  const target = { id: 'ssh-1', label: FAKE_KEY, host: FAKE_KEY, port: 22, username: FAKE_KEY, identityFile: FAKE_KEY }
+  for (const sshTargets of [undefined, null, {}, [], [null], [target]]) {
+    withHome(({ orca, scan }) => {
+      writeProfile(orca, 'local-default', { repos: [], ...(sshTargets === undefined ? {} : { sshTargets }) })
+      const plan = scan()
+      assert.deepEqual(skippedLabels(plan), sshTargets?.[0]?.id ? ['1 SSH host configuration'] : [])
+      assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
+    })
+  }
+})
+
+test('Orca: reports avatars only for Bots included in the plan', () => {
+  for (const domain of ['bots', 'botsNewerAgents', 'botsOverLimits']) {
+    for (const avatar of [undefined, null, '', 'mascot:A1']) {
+      withHome(({ home, orca, scan }) => {
+        const folder = join(home, '.orca', 'bots', 'ops')
+        mkdirSync(folder, { recursive: true })
+        writeFileSync(join(folder, 'SOUL.md'), '# Ops\n')
+        const profileBots = [{ id: 'b1', folder, avatar }, { id: 'b2', folder: 'absent', avatar: 'mascot:B1' }]
+        writeProfile(orca, 'local-default', { repos: [], [domain]: profileBots })
+        const plan = scan()
+        assert.equal(plan.bots.length, 1)
+        assert.deepEqual(skippedLabels(plan), avatar ? ['1 Bot avatar'] : [])
+        assert.deepEqual(scanSources([], { homeDir: home, env: {} }).skipped, [])
+      })
+    }
+  }
+})
+
 test('Orca: names Bots from profile, then bot.json, then SOUL.md heading or folder', () => {
   withHome(({ home, orca, scan }) => {
     const add = (dir, soul, name) => {

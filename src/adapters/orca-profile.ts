@@ -55,8 +55,10 @@ const DOCUMENTS = [
   'folderWorkspaces',
   'worktreeMeta',
   'botsNewerAgents',
+  'botsOverLimits',
   'bots',
   'automations',
+  'sshTargets',
 ]
 
 export function str(value: unknown): string | null {
