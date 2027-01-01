@@ -619,10 +619,11 @@ test('Orca: imports the Bots the profile lists, or every folder when the list ca
     }
     const empty = { bots: [], botsUnreadable: [], automations: [] }
     assert.equal(names('damage', empty, damage).length, 3)
-    // Each alone: `__proto__` inside a list still names the prototype, and a key that is no JSON.
-    const keys = [['__proto__'], [['__proto__']], '[']
+    // Each alone: `__proto__` inside a list still names the prototype, a key that is no
+    // JSON, and the length of the list.
+    const keys = [['__proto__'], [['__proto__']], '[', 'length']
     keys.forEach((key, n) => {
-      const bots = parts(['', [{ folder: 'ops' }]], [key, {}])
+      const bots = parts(['', [{ folder: 'ops' }]], [key, 0])
       assert.equal(names(`key${n}`, empty, { bots }).length, 3)
     })
     const unc = { bots: [], botsUnreadable: [{ folder: '\\\\?\\UNC\\srv\\share\\old' }] }
@@ -643,8 +644,14 @@ test('Orca: imports the Bots the profile lists, or every folder when the list ca
     const accented = join(home, '.orca/bots', 'caf\u00e9')
     mkdirSync(accented.normalize('NFD'))
     writeFileSync(join(accented.normalize('NFD'), 'SOUL.md'), 'Watches.\n')
-    const anyForm = mkdirSync(accented, { recursive: true }) === undefined
+    mkdirSync(join(home, 'caf\u00e9'.normalize('NFD')))
+    const anyForm = mkdirSync(join(home, 'caf\u00e9'), { recursive: true }) === undefined
     const form = { bots: [{ folder: 'caf\u00e9' }] }
     assert.equal(names('form', form).length, anyForm ? 1 : 0)
+    // A space at the end is part of a folder's name (Windows drops it).
+    if (process.platform === 'win32') return
+    mkdirSync(join(home, '.orca/bots', 'ops '))
+    writeFileSync(join(home, '.orca/bots', 'ops ', 'SOUL.md'), 'Watches.\n')
+    assert.deepEqual(names('space', { bots: [{ folder: '/bots/ops ' }] }), ['ops '])
   })
 })

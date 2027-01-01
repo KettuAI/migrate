@@ -148,6 +148,8 @@ function joinParts(rows: Iterable<Row>): { value: unknown; damaged: boolean } {
         if (!Object.hasOwn(parent, key)) parent[key] = {}
         parent = parent[key] as Row
       }
+      // Writing a list's length would drop elements without leaving a gap.
+      if (last === 'length' && Array.isArray(parent)) throw new Error('unusable part key')
       parent[last] = part
     } catch {
       damaged = true
@@ -462,7 +464,7 @@ const BOT_LISTS = ['botsNewerAgents', 'botsUnreadable', 'bots']
 type FolderName = (folder: unknown) => string
 
 /** No folder's name: empty (a drive or share root), `.`, `..`, or one with a NUL. */
-const UNUSABLE = /^\.{0,2}$|\0/
+const UNUSABLE = /^\s*\.{0,2}\s*$|\0/
 
 /**
  * Names the Bot folder of a Windows or POSIX path, spelled as it is in `botsDir`.
@@ -477,12 +479,18 @@ export function botFolderNames(botsDir: string): FolderName {
   }
   return (folder) => {
     // `\\?\UNC\server\share` is the long form of a share root.
-    const path = (str(folder) ?? '').replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, '\\\\')
+    const raw = typeof folder === 'string' ? folder : ''
+    const path = raw.replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, '\\\\')
     const name = win32.parse(path).base
     if (UNUSABLE.test(name) || entries.includes(name)) return name
     if (!pathExists(join(botsDir, name))) return name
-    const fold = (text: string): string => text.normalize('NFC').toLowerCase()
-    return entries.find((entry) => fold(entry) === fold(name)) ?? name
+    const nfc = (text: string): string => text.normalize('NFC')
+    const fold = (text: string): string => nfc(text).toLowerCase()
+    return (
+      entries.find((entry) => nfc(entry) === nfc(name)) ??
+      entries.find((entry) => fold(entry) === fold(name)) ??
+      name
+    )
   }
 }
 
