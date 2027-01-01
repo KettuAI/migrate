@@ -1,5 +1,5 @@
 import { readdirSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, win32 } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
   AdapterScanOptions,
@@ -752,12 +752,27 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   report(losses.truncated, 'session', 'Only their latest messages were kept')
   report(losses.clipped, 'long message', 'Cut to fit the message length limit')
   report(losses.images, 'image', 'Attached images are not migrated')
+  const targets = documents?.values.get('sshTargets')
+  const hostCount = Array.isArray(targets)
+    ? targets.filter((target) => str(record(target).id) && str(record(target).host)).length
+    : 0
+  report(hostCount, 'SSH host configuration', 'SSH host configurations are not migrated')
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap, catalog)
   const schedules = documents
     ? readBotSchedules(documents, skipped)
     : new Map<string, MigratedBotRoutine[]>()
   scanOrcaBots(roots.botsDir, documents ? readBotNames(documents) : new Map(), schedules, bots, skipped, warnings)
+  const profileBots = ['botsNewerAgents', 'botsOverLimits', 'bots'].flatMap((domain) => {
+    const value = documents?.values.get(domain)
+    return Array.isArray(value) ? value.map(record) : []
+  })
+  const avatars = new Map(profileBots.map((bot) => [win32.basename(str(bot.folder) ?? ''), str(bot.avatar)]))
+  report(
+    bots.filter((bot) => avatars.get(basename(bot.sourcePath))).length,
+    'Bot avatar',
+    'Bot avatars, including Orca mascots, are not migrated',
+  )
   for (const [folder, routines] of schedules) {
     skipped.push({
       source: 'orca',
