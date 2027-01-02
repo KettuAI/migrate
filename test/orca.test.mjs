@@ -70,10 +70,11 @@ function writeProfile(orca, id, documents, parts = {}) {
       domain,
       legacyRevision,
     )
-    Object.entries(value).forEach(([key, part], ordinal) =>
+    const entries = Array.isArray(value) ? value : Object.entries(value)
+    entries.forEach(([key, part], ordinal) =>
       db
         .prepare("INSERT INTO profile_state_document_parts VALUES (?, ?, ?, ?, 'h')")
-        .run(domain, JSON.stringify([key]), ordinal, JSON.stringify(part)),
+        .run(domain, key === '[' ? key : JSON.stringify(key ? [key] : []), ordinal, JSON.stringify(part)),
     )
   }
   db.close()
@@ -519,7 +520,8 @@ test('Orca: names Bots from profile, then bot.json, then SOUL.md heading or fold
     add('b2', '# How I work\n', 'From Json')
     add('b3', '# From Heading\n')
     add('b4', 'No heading.\n')
-    writeProfile(orca, 'local-default', { repos: [], bots: [{ id: '1', name: 'Release Helper', folder: 'C:\\bots\\b1' }] })
+    const unnamed = ['b2', 'b3', 'b4'].map((folder) => ({ folder }))
+    writeProfile(orca, 'local-default', { repos: [], bots: [{ id: '1', name: 'Release Helper', folder: 'C:\\bots\\b1' }, ...unnamed] })
     const byId = new Map(scan().bots.map((b) => [b.id, b.name]))
     assert.deepEqual(['b1', 'b2', 'b3', 'b4'].map((d) => byId.get(`orca-bot:${d}`)), ['Release Helper', 'From Json', 'From Heading', 'b4'])
   })
@@ -576,5 +578,81 @@ test('Orca: brings the schedules of Bots that a 5-field cron expression can say'
       assert.ok(skippedLabels(plan).includes(label), label)
     }
     assert.ok(!JSON.stringify(plan).includes(FAKE_KEY))
+  })
+})
+
+test('Orca: imports the Bots the profile lists, or every folder when the list cannot be read', () => {
+  withHome(({ home, orca, scan }) => {
+    for (const folder of ['ops', 'newer', 'old']) {
+      mkdirSync(join(home, '.orca', 'bots', folder), { recursive: true })
+      writeFileSync(join(home, '.orca', 'bots', folder, 'SOUL.md'), 'Watches.\n')
+    }
+    const names = (profile, documents, parts) => {
+      writeIndex(orca, profile, [profile])
+      writeProfile(orca, profile, documents, parts)
+      return scan().bots.map((bot) => bot.name)
+    }
+    const listed = (ops) => ({
+      bots: [{ id: 'b', folder: `C:\\bots\\${ops}` }],
+      botsNewerAgents: [{ folder: join(home, 'newer') }],
+      automations: [{ bot: { botId: 'b' }, rrule: '0 9 * * *' }],
+    })
+    assert.deepEqual(names('listed', listed('ops')), ['newer', 'ops'])
+    const { bots, skipped } = scan()
+    assert.equal(bots[1].routines.length, 1)
+    const notes = skipped.map((item) => [item.category, item.label, item.path])
+    const old = join(home, '.orca/bots/old')
+    assert.deepEqual(notes, [['unsupported', 'Bot directory old', old]])
+    assert.equal(skipped[0].reason, 'Not in the Bot list of the active Orca profile')
+    // Another letter case counts only where the file system finds the folder by it. Making a
+    // folder that is there already returns nothing, so this says whether it ignores case.
+    const anyCase = mkdirSync(join(home, 'CODE'), { recursive: true }) === undefined
+    assert.deepEqual(names('cased', listed('Ops')), anyCase ? ['newer', 'ops'] : ['newer'])
+    assert.equal(scan().bots.at(-1).routines.length, anyCase ? 1 : 0)
+    // Damaged lists from parts: a missing element, one hidden by another key, a new prototype.
+    const parts = (...value) => ({ legacyRevision: 4, value })
+    const gap = [['', []], ['1', { folder: 'ops' }]]
+    const damage = {
+      botsUnreadable: parts(...gap, ['x', {}]),
+      automations: parts(...gap),
+      bots: parts(['', []], ['__proto__', {}]),
+    }
+    const empty = { bots: [], botsUnreadable: [], automations: [] }
+    assert.equal(names('damage', empty, damage).length, 3)
+    assert.equal(names('gap', empty, { botsUnreadable: parts(...gap) }).length, 3)
+    // Each alone: `__proto__` inside a list still names the prototype, a key that is no
+    // JSON, and the length of the list.
+    const keys = [['__proto__'], [['__proto__']], '[', 'length']
+    keys.forEach((key, n) => {
+      const bots = parts(['', [{ folder: 'ops' }]], [key, 0])
+      assert.equal(names(`key${n}`, empty, { bots }).length, 3)
+    })
+    const unc = { bots: [], botsUnreadable: [{ folder: '\\\\?\\UNC\\srv\\share\\old' }] }
+    assert.deepEqual(names('kept', unc), ['old'])
+    assert.deepEqual(names('empty', { bots: [] }), [])
+    const damaged = { bots: [], botsNewerAgents: '[{' }
+    const shares = ['\\\\srv\\share', '\\\\srv\\share\\', '\\\\?\\UNC\\srv\\share']
+    const odd = ['..', 'C:\\', '\\', 'a\0b', 7, ...shares]
+    const rootless = odd.map((folder) => ({ bots: [{ folder }] }))
+    const unsure = [{ botsNewerAgents: [] }, { bots: {} }, { bots: null }, ...rootless, damaged]
+    unsure.forEach((documents, n) => assert.equal(names(`p${n}`, documents).length, 3))
+    const rrule = '0 9 * * *'
+    const automations = [{ bot: { botId: 'r' }, rrule }]
+    const lost = { bots: [{ id: 'r', folder: 'C:\\' }], automations }
+    assert.equal(names('lost', lost).length, 3)
+    assert.equal(scan().skipped[0].reason, 'Its Bot has no usable folder name')
+    // macOS finds a folder by either Unicode form of its name.
+    const accented = join(home, '.orca/bots', 'caf\u00e9'.normalize('NFD'))
+    mkdirSync(accented)
+    writeFileSync(join(accented, 'SOUL.md'), 'Watches.\n')
+    mkdirSync(join(home, 'caf\u00e9'.normalize('NFD')))
+    const anyForm = mkdirSync(join(home, 'caf\u00e9'), { recursive: true }) === undefined
+    const form = { bots: [{ folder: 'caf\u00e9' }] }
+    assert.equal(names('form', form).length, anyForm ? 1 : 0)
+    // A space at the end is part of a folder's name (Windows drops it).
+    if (process.platform === 'win32') return
+    mkdirSync(join(home, '.orca/bots', 'ops '))
+    writeFileSync(join(home, '.orca/bots', 'ops ', 'SOUL.md'), 'Watches.\n')
+    assert.deepEqual(names('space', { bots: [{ folder: '/bots/ops ' }] }), ['ops '])
   })
 })

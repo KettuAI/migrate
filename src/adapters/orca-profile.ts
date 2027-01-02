@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, win32 } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type {
@@ -55,6 +56,7 @@ const DOCUMENTS = [
   'folderWorkspaces',
   'worktreeMeta',
   'botsNewerAgents',
+  'botsUnreadable',
   'bots',
   'automations',
 ]
@@ -131,6 +133,10 @@ function joinParts(rows: Iterable<Row>): { value: unknown; damaged: boolean } {
   for (const row of rows) {
     try {
       const path = JSON.parse(String(row.part_key)) as string[]
+      // As a key, `__proto__` would swap out what the value is made of, also from inside a list.
+      if (path.some((key) => typeof key === 'object' || key === '__proto__')) {
+        throw new Error('unusable part key')
+      }
       const part: unknown = JSON.parse(String(row.payload))
       const last = path.pop()
       if (last === undefined) {
@@ -142,6 +148,8 @@ function joinParts(rows: Iterable<Row>): { value: unknown; damaged: boolean } {
         if (!Object.hasOwn(parent, key)) parent[key] = {}
         parent = parent[key] as Row
       }
+      // Writing a list's length would drop elements without leaving a gap.
+      if (last === 'length' && Array.isArray(parent)) throw new Error('unusable part key')
       parent[last] = part
     } catch {
       damaged = true
@@ -239,7 +247,13 @@ export function readActiveProfile(
     }
   }
   for (const [domain, value] of documents?.values ?? []) {
-    if (domain !== 'worktreeMeta' && !Array.isArray(value)) documents?.unreadable.add(domain)
+    if (domain === 'worktreeMeta') continue
+    // A list put together from parts can miss elements: keep those it has, but do not trust it.
+    const keys = Object.keys(Array.isArray(value) ? value : [])
+    const gaps =
+      Array.isArray(value) && (keys.length !== value.length || keys.some((k, i) => k !== `${i}`))
+    if (gaps) documents?.values.set(domain, Object.values(value as unknown[]))
+    if (gaps || !Array.isArray(value)) documents?.unreadable.add(domain)
   }
   if (!documents) {
     warnings.push({
@@ -444,14 +458,67 @@ function toCron(raw: string): string | null {
 /** From this start on, a schedule only stands for the events beside it and never comes due. */
 const NEVER_DUE = Date.UTC(9999, 0, 1)
 
+/** Orca keeps a Bot it cannot read itself in `botsUnreadable`; that one is not deleted. */
+const BOT_LISTS = ['botsNewerAgents', 'botsUnreadable', 'bots']
+
+type FolderName = (folder: unknown) => string
+
+/** No folder's name: empty (a drive or share root), `.`, `..`, or one with a NUL. */
+const UNUSABLE = /^\s*\.{0,2}\s*$|\0/
+
+/**
+ * Names the Bot folder of a Windows or POSIX path, spelled as it is in `botsDir`.
+ * Another letter case counts only where the file system finds the folder by it.
+ */
+export function botFolderNames(botsDir: string): FolderName {
+  let entries: string[] = []
+  try {
+    entries = readdirSync(botsDir).sort()
+  } catch {
+    // No folders, so there is no other spelling to find.
+  }
+  return (folder) => {
+    // `\\?\UNC\server\share` is the long form of a share root.
+    const raw = typeof folder === 'string' ? folder : ''
+    const path = raw.replace(/^[\\/]{2}\?[\\/]UNC[\\/]/i, '\\\\')
+    const name = win32.parse(path).base
+    if (UNUSABLE.test(name) || entries.includes(name)) return name
+    if (!pathExists(join(botsDir, name))) return name
+    const nfc = (text: string): string => text.normalize('NFC')
+    const fold = (text: string): string => nfc(text).toLowerCase()
+    return (
+      entries.find((entry) => nfc(entry) === nfc(name)) ??
+      entries.find((entry) => fold(entry) === fold(name)) ??
+      name
+    )
+  }
+}
+
+/** The Bots the profile lists, by folder name; null when the list cannot be trusted. */
+export function readBotList(
+  documents: OrcaDocuments | null,
+  folderName: FolderName,
+): Map<string, Row> | null {
+  if (!documents?.values.has('bots')) return null
+  if (BOT_LISTS.some((key) => documents.unreadable.has(key))) return null
+  const lists = BOT_LISTS.map((k) => (documents.values.has(k) ? documents.values.get(k) : []))
+  if (!lists.every((list) => Array.isArray(list))) return null
+  const rows = lists.flat().map(record)
+  const bots = new Map<string, Row>(rows.map((bot) => [folderName(bot.folder), bot]))
+  return [...bots.keys()].some((name) => UNUSABLE.test(name)) ? null : bots
+}
+
 /** The names of Bots in the active profile, by folder name. */
-export function readBotNames(documents: OrcaDocuments): Map<string, string> {
+export function readBotNames(
+  documents: OrcaDocuments,
+  folderName: FolderName,
+): Map<string, string> {
   const names = new Map<string, string>()
-  for (const domain of ['botsNewerAgents', 'bots']) {
+  for (const domain of BOT_LISTS) {
     const bots = documents.values.get(domain)
     for (const bot of Array.isArray(bots) ? bots.map(record) : []) {
-      const key = win32.basename(str(bot.folder) ?? ''), name = str(bot.name)
-      if (key && name) names.set(key, name)
+      const name = str(bot.name)
+      if (name) names.set(folderName(bot.folder), name)
     }
   }
   return names
@@ -460,15 +527,15 @@ export function readBotNames(documents: OrcaDocuments): Map<string, string> {
 /** The schedules of each Bot, by the name of its folder. */
 export function readBotSchedules(
   documents: OrcaDocuments,
+  folderName: FolderName,
   skipped: SkippedItem[],
 ): Map<string, MigratedBotRoutine[]> {
   const folders = new Map<string, string>()
-  for (const domain of ['botsNewerAgents', 'bots']) {
+  for (const domain of BOT_LISTS) {
     const bots = documents.values.get(domain)
     for (const bot of Array.isArray(bots) ? bots.map(record) : []) {
       const id = str(bot.id)
-      const folder = str(bot.folder)
-      if (id && folder) folders.set(id, basename(folder))
+      if (id) folders.set(id, folderName(bot.folder))
     }
   }
   const schedules = new Map<string, MigratedBotRoutine[]>()
@@ -481,7 +548,8 @@ export function readBotSchedules(
       ofProjects++
       continue
     }
-    const folder = folders.get(botId)
+    const named = folders.get(botId)
+    const folder = named === undefined || UNUSABLE.test(named) ? undefined : named
     const name = str(automation.name) ?? 'Schedule'
     const prompt = str(automation.prompt)
     const skip = (reason: string): void => {
@@ -502,7 +570,9 @@ export function readBotSchedules(
       continue
     }
     if (!folder) {
-      skip('Its Bot is no longer in Orca')
+      skip(
+        named === undefined ? 'Its Bot is no longer in Orca' : 'Its Bot has no usable folder name',
+      )
       continue
     }
     const hasEvents = Array.isArray(automation.on) && automation.on.length > 0

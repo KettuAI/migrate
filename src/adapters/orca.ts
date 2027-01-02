@@ -33,9 +33,11 @@ import { detectSecretInText, isCredentialPath, isSafeSubpath } from '../security
 import { counted, NO_HISTORY, omittedReason, TranscriptBuilder, usableTitle } from '../transcript.js'
 import {
   addProjectPath,
+  botFolderNames,
   isInside,
   type OrcaCatalog,
   readActiveProfile,
+  readBotList,
   readBotNames,
   readBotSchedules,
   readCatalog,
@@ -464,6 +466,7 @@ function scanOrcaWorkspaces(
 
 function scanOrcaBots(
   botsDir: string,
+  listed: Map<string, unknown> | null,
   botNames: Map<string, string>,
   schedules: Map<string, MigratedBotRoutine[]>,
   bots: MigratedBot[],
@@ -473,7 +476,7 @@ function scanOrcaBots(
   if (!isDirectory(botsDir)) return
   let entries: string[]
   try {
-    entries = readdirSync(botsDir)
+    entries = readdirSync(botsDir).sort()
   } catch {
     return
   }
@@ -492,6 +495,16 @@ function scanOrcaBots(
       continue
     }
     if (!isDirectory(botDir)) continue
+    if (listed && !listed.has(entry)) {
+      skipped.push({
+        source: 'orca',
+        category: 'unsupported',
+        label: `Bot directory ${entry}`,
+        reason: 'Not in the Bot list of the active Orca profile',
+        path: botDir,
+      })
+      continue
+    }
 
     const soulPath = join(botDir, 'SOUL.md')
     const rolePath = join(botDir, 'ROLE.md')
@@ -754,10 +767,13 @@ export function scanOrca(opts: AdapterScanOptions): AdapterScanResult {
   report(losses.images, 'image', 'Attached images are not migrated')
 
   scanOrcaWorkspaces(roots.workspacesDir, projectMap, catalog)
+  const folderName = botFolderNames(roots.botsDir)
   const schedules = documents
-    ? readBotSchedules(documents, skipped)
+    ? readBotSchedules(documents, folderName, skipped)
     : new Map<string, MigratedBotRoutine[]>()
-  scanOrcaBots(roots.botsDir, documents ? readBotNames(documents) : new Map(), schedules, bots, skipped, warnings)
+  const listed = readBotList(documents, folderName)
+  const names = documents ? readBotNames(documents, folderName) : new Map<string, string>()
+  scanOrcaBots(roots.botsDir, listed, names, schedules, bots, skipped, warnings)
   for (const [folder, routines] of schedules) {
     skipped.push({
       source: 'orca',
