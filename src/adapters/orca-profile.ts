@@ -473,7 +473,7 @@ const UNUSABLE = /^\s*\.{0,2}\s*$|\0/
 export function botFolderNames(botsDir: string): FolderName {
   let entries: string[] = []
   try {
-    entries = readdirSync(botsDir)
+    entries = readdirSync(botsDir).sort()
   } catch {
     // No folders, so there is no other spelling to find.
   }

@@ -619,6 +619,7 @@ test('Orca: imports the Bots the profile lists, or every folder when the list ca
     }
     const empty = { bots: [], botsUnreadable: [], automations: [] }
     assert.equal(names('damage', empty, damage).length, 3)
+    assert.equal(names('gap', empty, { botsUnreadable: parts(...gap) }).length, 3)
     // Each alone: `__proto__` inside a list still names the prototype, a key that is no
     // JSON, and the length of the list.
     const keys = [['__proto__'], [['__proto__']], '[', 'length']
@@ -641,9 +642,9 @@ test('Orca: imports the Bots the profile lists, or every folder when the list ca
     assert.equal(names('lost', lost).length, 3)
     assert.equal(scan().skipped[0].reason, 'Its Bot has no usable folder name')
     // macOS finds a folder by either Unicode form of its name.
-    const accented = join(home, '.orca/bots', 'caf\u00e9')
-    mkdirSync(accented.normalize('NFD'))
-    writeFileSync(join(accented.normalize('NFD'), 'SOUL.md'), 'Watches.\n')
+    const accented = join(home, '.orca/bots', 'caf\u00e9'.normalize('NFD'))
+    mkdirSync(accented)
+    writeFileSync(join(accented, 'SOUL.md'), 'Watches.\n')
     mkdirSync(join(home, 'caf\u00e9'.normalize('NFD')))
     const anyForm = mkdirSync(join(home, 'caf\u00e9'), { recursive: true }) === undefined
     const form = { bots: [{ folder: 'caf\u00e9' }] }
